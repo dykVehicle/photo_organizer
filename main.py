@@ -17,6 +17,10 @@ import sys
 import time
 from datetime import datetime
 
+if sys.platform == 'win32':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
+
 from tqdm import tqdm
 
 from interrupt import set_interrupted
@@ -88,6 +92,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--verbose", "-v", action="store_true", help="显示详细日志")
     p.add_argument("--fix-po", action="store_true",
                    help="修复之前错误产生的 _po 后缀文件（重命名回原始名称）")
+
+    p.add_argument("--fix-time", action="store_true", default=False,
+                   help="复制后修正文件时间戳为真实拍摄时间（默认关闭，可单独用 fix_timestamps.py 执行）")
+
+    p.add_argument("--write-exif", action="store_true", default=False,
+                   help="向缺少拍摄时间的文件写入元数据（JPEG写EXIF, 视频写creation_time, PNG写tEXt）")
+
+    p.add_argument("--move", action="store_true", default=False,
+                   help="移动源文件而非复制（同盘 rename 秒移，保护目录中的文件仍为复制）")
 
     p.add_argument("--nsfw", action="store_true", default=True,
                    help="启用 NSFW 两阶段检测（默认开启，仅扫描标记不移动）")
@@ -206,6 +219,128 @@ def _generate_report_safe(result, report_dir, target_devices, scan_dirs, logger)
         return None, None
 
 
+def _generate_time_fix_reports(result, report_dir, logger):
+    """从复制记录中直接生成时间修复 CSV 报告（无需重新扫描）。"""
+    import csv
+    import re
+
+    _QUARTER_FULL_RE = re.compile(r"\d{4}-Q\d-M\d+-\d+-\d+")
+
+    ok_records = [r for r in result.records if r.status in ("ok", "dry_run") and r.extra_info.get("_true_dt")]
+    if not ok_records:
+        return
+
+    all_rows = []
+    move_rows = []
+
+    for r in ok_records:
+        dest = r.destination
+        true_dt_str = r.extra_info["_true_dt"]
+        target_quarter = r.extra_info.get("_target_quarter", "")
+
+        cur_qm = _QUARTER_FULL_RE.search(dest)
+        cur_quarter = cur_qm.group() if cur_qm else ""
+        need_path = cur_quarter != "" and cur_quarter != target_quarter
+
+        if need_path:
+            parts = dest.split(os.sep)
+            for i, part in enumerate(parts):
+                if _QUARTER_FULL_RE.fullmatch(part):
+                    parts[i] = target_quarter
+                    break
+            new_dest = os.sep.join(parts)
+        else:
+            new_dest = dest
+
+        stat_path = dest if os.path.exists(dest) else r.source
+        try:
+            st = os.stat(stat_path)
+            cur_mtime = datetime.fromtimestamp(st.st_mtime)
+            cur_ctime = datetime.fromtimestamp(st.st_ctime)
+        except OSError:
+            cur_mtime = cur_ctime = ""
+
+        true_dt_parsed = datetime.strptime(true_dt_str, "%Y-%m-%d %H:%M:%S")
+        if cur_mtime:
+            time_diff = abs((cur_mtime - true_dt_parsed).total_seconds())
+            ctime_diff = abs((cur_ctime - true_dt_parsed).total_seconds())
+            need_time = time_diff > 60 or ctime_diff > 60
+        else:
+            need_time = False
+
+        row = {
+            "filename": os.path.basename(dest),
+            "type": r.media_type,
+            "source": dest,
+            "destination": new_dest,
+            "cur_quarter": cur_quarter,
+            "target_quarter": target_quarter,
+            "true_dt": true_dt_str,
+            "exif_original": r.extra_info.get("_exif_original", ""),
+            "exif_digitized": r.extra_info.get("_exif_digitized", ""),
+            "exif_datetime": r.extra_info.get("_exif_datetime", ""),
+            "video_creation": r.extra_info.get("_video_creation", ""),
+            "mtime": str(cur_mtime) if cur_mtime else "",
+            "ctime": str(cur_ctime) if cur_ctime else "",
+            "need_time": need_time,
+            "need_path": need_path,
+        }
+        all_rows.append(row)
+
+        if need_path:
+            move_rows.append(row)
+
+    try:
+        full_csv = os.path.join(report_dir, "fix_timestamps_full_report.csv")
+        with open(full_csv, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow([
+                "文件名", "文件类型", "源路径", "目标路径",
+                "当前季度", "目标季度", "真实拍摄时间",
+                "EXIF拍摄时间(DateTimeOriginal)", "EXIF数字化时间(DateTimeDigitized)",
+                "EXIF保存时间(ImageDateTime)", "视频创建时间(creation_time)",
+                "修改时间(mtime)", "创建时间(ctime)",
+                "需修复时间", "需移动路径",
+            ])
+            for row in all_rows:
+                w.writerow([
+                    row["filename"], row["type"], row["source"], row["destination"],
+                    row["cur_quarter"], row["target_quarter"], row["true_dt"],
+                    row["exif_original"], row["exif_digitized"],
+                    row["exif_datetime"], row["video_creation"],
+                    row["mtime"], row["ctime"],
+                    "是" if row["need_time"] else "否",
+                    "是" if row["need_path"] else "否",
+                ])
+        need_time_cnt = sum(1 for r in all_rows if r["need_time"])
+        need_path_cnt = len(move_rows)
+        logger.info("时间修复报告: %s (%d 条, 需修复时间 %d, 需移动 %d)",
+                     full_csv, len(all_rows), need_time_cnt, need_path_cnt)
+
+        if move_rows:
+            moves_csv = os.path.join(report_dir, "fix_timestamps_moves.csv")
+            with open(moves_csv, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                w.writerow([
+                    "文件名", "源路径", "目标路径",
+                    "当前季度", "目标季度", "真实拍摄时间",
+                    "EXIF拍摄时间(DateTimeOriginal)", "EXIF数字化时间(DateTimeDigitized)",
+                    "EXIF保存时间(ImageDateTime)", "视频创建时间(creation_time)",
+                    "修改时间(mtime)", "创建时间(ctime)",
+                ])
+                for row in move_rows:
+                    w.writerow([
+                        row["filename"], row["source"], row["destination"],
+                        row["cur_quarter"], row["target_quarter"], row["true_dt"],
+                        row["exif_original"], row["exif_digitized"],
+                        row["exif_datetime"], row["video_creation"],
+                        row["mtime"], row["ctime"],
+                    ])
+            logger.info("需移动文件报告: %s (%d 条)", moves_csv, len(move_rows))
+    except Exception as e:
+        logger.warning("时间修复报告生成失败: %s", e)
+
+
 _ctrl_c_count = 0
 
 
@@ -321,6 +456,14 @@ def main() -> None:
     else:
         logger.info("文档检测: 已禁用（--no-document）")
 
+    if args.fix_time:
+        logger.info("时间修复: 已启用（--fix-time），复制后将修正文件时间戳")
+    else:
+        logger.info("时间修复: 已关闭（如需修正时间，可加 --fix-time 或单独运行 fix_timestamps.py）")
+
+    if args.move:
+        logger.info("移动模式: 已启用（--move），源文件将被移动而非复制（保护目录除外）")
+
     if args.dry_run:
         logger.info("=== 试运行模式：不会实际复制文件 ===")
 
@@ -397,6 +540,9 @@ def main() -> None:
             nsfw_detector=nsfw_detector,
             nsfw_copy=args.nsfw_copy,
             doc_detector=doc_detector,
+            fix_time=args.fix_time,
+            move_mode=args.move,
+            write_exif=args.write_exif,
         )
 
         for record in result.records:
@@ -472,6 +618,10 @@ def main() -> None:
             result, report_dir, target_devices, args.scan_dirs, logger,
         )
 
+        # ── 时间修复报告（从已有记录直接生成，无需重新扫描） ──
+        if not interrupted:
+            _generate_time_fix_reports(result, report_dir, logger)
+
         total_time = time.time() - t0
         logger.info("=" * 60)
         logger.info("%s", "中断后报告已生成!" if interrupted else "全部完成!")
@@ -486,6 +636,14 @@ def main() -> None:
         logger.info("  非目标设备: %d 个", result.skipped_not_target)
         logger.info("  无设备信息: %d 个", result.skipped_no_device)
         logger.info("  错误:       %d 个", result.errors)
+        if args.write_exif:
+            _mw_written = sum(1 for r in result.records if r.extra_info.get("_meta_written", "").startswith("已写入"))
+            _mw_planned = sum(1 for r in result.records if r.extra_info.get("_meta_written", "").startswith("将写入"))
+            _mw_skip = sum(1 for r in result.records if r.extra_info.get("_meta_written") and not r.extra_info["_meta_written"].startswith(("已写入", "将写入")))
+            if args.dry_run:
+                logger.info("  元数据将写入: %d 个, 跳过: %d 个", _mw_planned, _mw_skip)
+            else:
+                logger.info("  元数据已写入: %d 个, 跳过: %d 个", _mw_written, _mw_skip)
         logger.info("  总耗时:     %.1f 秒", total_time)
         logger.info("=" * 60)
 

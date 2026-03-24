@@ -2,6 +2,126 @@
 
 自动扫描电脑所有磁盘中的**照片和视频**，根据 EXIF / 视频元数据区分**相机/手机**拍摄，按**设备型号 + 年-季度-月**整理到目标文件夹，并生成溯源报告。
 
+### 组合使用
+
+`--copy-all` 和 `--copy-unknown*` 可自由组合，互不干扰：
+
+```bash
+
+#优先：
+python main.py --copy-all --copy-unknown --fix-time --write-exif --nsfw-copy --output-dir "H:\All_相册_20260311" --scan-dirs "H:\All_相册_20260311" #扫描，并且复制和移动文件，并且修复时间信息，填写拍摄日期，nsfw操作。未知设备复制图片和视频
+
+# 不限设备 + 也复制未识别的照片（不含未识别视频）
+python main.py --dry-run --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260307" --scan-dirs "H:\All_相册_20260307" #仅扫描，不复制和移动文件
+
+python main.py --copy-all --copy-unknown --fix-time --output-dir "H:\All_相册_20260311" --scan-dirs "H:\All_相册_20260311" #扫描，并且复制和移动文件，并且修复时间信息，冻结nsfw操作。未知设备复制图片和视频
+
+python main.py --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260307" --scan-dirs "E:\相册_E" "F:\相册_F" "G:\相册_G" "I:\相册_I" "S:\media_3t\相册_rpi" "H:\Backup\" "H:\All_相册_20260305\" "H:\All_相册_20260306\" "H:\相册源文件\"
+
+python main.py --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260306" --scan-dirs "H:\All_相册_20260305\" "H:\Backup\" "H:\相册备份_20260301\" "H:\相册源文件\"
+
+
+# 不限设备 + 复制全部未识别文件（照片+视频）= 复制一切
+python main.py --copy-all --copy-unknown --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
+
+# 只复制小米+苹果 + 同时复制未识别照片
+python main.py --devices xiaomi,apple --copy-unknown-photo --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
+
+# 禁用 NSFW 检测
+python main.py --no-nsfw --copy-all --copy-unknown-photo --output-dir "H:\All_相册" --scan-dirs "G:\相册_G"
+```
+
+### 时间修复（fix_timestamps.py）
+
+整理后的文件可能因跨盘复制导致 mtime/ctime 变为复制时间，使云盘排序错误。`fix_timestamps.py` 可扫描已整理目录，匹配真实拍摄时间并修正文件时间戳，同时校正年-季度目录归属。
+
+**推荐工作流程：**
+
+```bash
+# 步骤 1：整理文件（默认不改时间）
+python main.py --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260307" --scan-dirs "H:\All_相册_20260307"
+
+# 步骤 2：DRY-RUN 扫描时间报告（默认，仅生成报告，不修改任何文件）
+python fix_timestamps.py --scan-dir "H:\All_相册_20260307"
+
+# 查看报告（自动保存在第一个扫描目录下）
+#   - fix_timestamps_full_report.csv  完整扫描报告（所有文件）
+#   - fix_timestamps_moves.csv        需要移动的文件清单
+
+# 步骤 3：确认报告无误后，真正执行修改
+python fix_timestamps.py --apply --scan-dir "H:\All_相册_20260307"
+```
+
+**一步到位（整理时直接修正时间）：**
+
+```bash
+python main.py --copy-all --copy-unknown-photo --fix-time --output-dir "H:\All_相册_20260307" --scan-dirs "H:\All_相册_20260307"
+```
+
+> 两边时间匹配逻辑完全一致（共享 `time_utils.py` 模块），结果保证相同。
+
+**更多 fix_timestamps.py 用法：**
+
+```bash
+# 限制扫描数量（用于验证）
+python fix_timestamps.py --scan-dir "H:\All_相册_20260307\All_1_目标设备_手机照片" --limit 100
+
+# 同时写入缺失的 EXIF 拍摄时间（仅 JPEG）
+python fix_timestamps.py --apply --write-exif --scan-dir "H:\All_相册_20260307\All_1_目标设备_手机照片"
+
+# 指定移动报告导出路径
+python fix_timestamps.py --scan-dir "H:\All_相册_20260307\All_1_目标设备_手机照片" --export-moves "D:\reports\moves.csv"
+```
+
+**时间匹配优先级：**
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 1 | EXIF DateTimeOriginal | 拍摄时间（最可信） |
+| 2 | EXIF DateTimeDigitized | 数字化时间（拍摄时间缺失时可信） |
+| 3 | 视频 creation_time | ffprobe 读取的视频创建时间 |
+| 4 | 回退 min() | 取 EXIF DateTime、mtime、ctime、文件名日期中的最小合理值 |
+
+已内置相机重置日期过滤（2000-01-01 等）和年份范围校验（1993 ~ 明天），避免虚假时间污染。
+
+**修改的文件属性：** mtime（修改时间）+ Windows ctime（创建时间）→ 修正为真实拍摄时间；atime（访问时间）**不修改**。
+
+**fix_timestamps.py CLI 参数：**
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--scan-dir` | （必填） | 扫描目录（空格分隔多个路径） |
+| `--apply` | False | 真正执行修改（默认 DRY-RUN 仅报告） |
+| `--write-exif` | False | 对 JPEG 写入缺失的 EXIF DateTimeOriginal |
+| `--write-video-meta` | False | 对 MP4/MOV 用 ffmpeg 写入 creation_time（较慢） |
+| `--limit` | 0 | 限制扫描文件数（0 = 全量） |
+| `--export-moves` | 自动 | 自定义移动报告导出路径 |
+
+### 高级选项
+
+```bash
+# 调整线程数（CPU 利用率低时可增大）
+python main.py --workers 64
+
+# 禁用目录排除规则，扫描一切（最彻底，包括系统目录）
+python main.py --no-exclude --include-hidden
+
+# 指定输出盘符
+python main.py --dest-drive "F:\"
+
+# 指定完整输出目录（已有目录则续写，不再自动生成时间戳文件夹）
+python main.py --output-dir "H:\All_相册" --scan-dirs "G:\相册_G"
+
+# 试运行（不实际复制，仅生成报告）
+python main.py --dry-run --scan-dirs "G:\相册_G"
+
+# NSFW 自定义阈值（默认 0.5）
+python main.py --nsfw-threshold 0.6 --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
+
+# 禁用 NSFW 检测（加速运行）
+python main.py --no-nsfw --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
+```
+
 ## 功能特性
 
 - 全盘并行扫描（二级展开 + 多线程，默认 32 线程）
@@ -270,56 +390,6 @@ python main.py --copy-unknown-video --scan-dirs "G:\相册_G"
 python main.py --copy-unknown --scan-dirs "G:\相册_G"
 ```
 
-### 组合使用
-
-`--copy-all` 和 `--copy-unknown*` 可自由组合，互不干扰：
-
-```bash
-# 不限设备 + 也复制未识别的照片（不含未识别视频）
-python main.py --dry-run --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260307" --scan-dirs "H:\All_相册_20260307" #仅扫描，不复制和移动文件
-
-python main.py --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260307" --scan-dirs "H:\All_相册_20260307" #扫描，并且复制和移动文件
-
-python main.py --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260307" --scan-dirs "E:\相册_E" "F:\相册_F" "G:\相册_G" "I:\相册_I" "S:\media_3t\相册_rpi" "H:\Backup\" "H:\All_相册_20260305\" "H:\All_相册_20260306\" "H:\相册源文件\"
-
-python main.py --copy-all --copy-unknown-photo --output-dir "H:\All_相册_20260306" --scan-dirs "H:\All_相册_20260305\" "H:\Backup\" "H:\相册备份_20260301\" "H:\相册源文件\"
-
-
-# 不限设备 + 复制全部未识别文件（照片+视频）= 复制一切
-python main.py --copy-all --copy-unknown --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
-
-# 只复制小米+苹果 + 同时复制未识别照片
-python main.py --devices xiaomi,apple --copy-unknown-photo --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
-
-# 禁用 NSFW 检测
-python main.py --no-nsfw --copy-all --copy-unknown-photo --output-dir "H:\All_相册" --scan-dirs "G:\相册_G"
-```
-
-### 高级选项
-
-```bash
-# 调整线程数（CPU 利用率低时可增大）
-python main.py --workers 64
-
-# 禁用目录排除规则，扫描一切（最彻底，包括系统目录）
-python main.py --no-exclude --include-hidden
-
-# 指定输出盘符
-python main.py --dest-drive "F:\"
-
-# 指定完整输出目录（已有目录则续写，不再自动生成时间戳文件夹）
-python main.py --output-dir "H:\All_相册" --scan-dirs "G:\相册_G"
-
-# 试运行（不实际复制，仅生成报告）
-python main.py --dry-run --scan-dirs "G:\相册_G"
-
-# NSFW 自定义阈值（默认 0.5）
-python main.py --nsfw-threshold 0.6 --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
-
-# 禁用 NSFW 检测（加速运行）
-python main.py --no-nsfw --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
-```
-
 ## CLI 参数一览
 
 | 参数 | 默认值 | 说明 |
@@ -340,6 +410,7 @@ python main.py --no-nsfw --scan-dirs "G:\相册_G" --output-dir "H:\All_相册"
 | `--face` / `--no-face` | False | 人脸识别聚类（默认关闭；`--face` 开启） |
 | `--face-min-cluster` | 2 | 人脸聚类最小样本数（至少出现 N 张照片才建人物文件夹） |
 | `--face-cache-only` | False | 仅检测+缓存嵌入，不聚类不创建相册 |
+| `--fix-time` | False | 复制后修正文件时间戳为真实拍摄时间（默认关闭，可单独用 `fix_timestamps.py`） |
 | `--no-exclude` | False | 禁用目录排除规则 |
 | `--include-hidden` | False | 扫描隐藏目录 |
 | `--dry-run` | False | 试运行，不实际复制 |
@@ -455,6 +526,7 @@ python cleanup_source.py --execute "E:\相册_E" "F:\相册_F" "G:\相册_G" "I:
 ## 安全说明
 
 - **源文件只读**（整理阶段）：`main.py` 不修改/删除原始文件（扫描和复制均只读）
+- **时间修改默认关闭**：`main.py` 默认不修改文件时间戳，需显式 `--fix-time` 或单独运行 `fix_timestamps.py --apply`
 - **源文件清理**（清理阶段）：`cleanup_source.py` 需显式 `--execute` 才会删除，且删除前逐文件哈希验证
 - **同盘复用**：目标盘上已有的相同文件会被移动到新位置（不跨盘复制），原位置文件消失
 - 支持中断后重新运行（已复制的文件自动跳过）

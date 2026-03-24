@@ -522,6 +522,8 @@ def generate_report(
             "序号", "原始路径", "目标路径", "设备类型", "媒体类型",
             "设备品牌", "设备型号", "拍摄日期", "文件大小(字节)",
             "有EXIF日期", "状态", "哈希", "重复原始文件", "错误信息",
+            "元数据写入", "文档分数", "NSFW分数", "路由原因",
+            "文档缓存命中", "NSFW缓存命中",
         ])
         for i, r in enumerate(result.records, 1):
             writer.writerow([
@@ -531,6 +533,12 @@ def generate_report(
                 "是" if r.has_exif_date else "否",
                 STATUS_LABELS.get(r.status, ("", r.status))[1],
                 r.file_hash, r.dup_of, r.error_msg,
+                r.extra_info.get("_meta_written", ""),
+                r.extra_info.get("document_score", ""),
+                r.extra_info.get("nsfw_score", ""),
+                r.extra_info.get("route_reason", ""),
+                r.extra_info.get("doc_cache_hit", ""),
+                r.extra_info.get("nsfw_cache_hit", ""),
             ])
     logger.info("CSV 报告已生成: %s", csv_path)
 

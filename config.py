@@ -82,6 +82,7 @@ EXCLUDED_DRIVES = set()
 REUSE_PROTECTED_DIRS = {
     r"H:\相册备份_20260301",
     r"H:\相册源文件\小米14 wz",
+    # r"H:\All_相册_20260311",
 }
 
 # ── 源目录 → 设备标签后缀（区分同型号不同手机） ──
@@ -194,6 +195,10 @@ MODEL_ALIASES = {
     "hm note": "Redmi Note",
     "hm note 1td": "Redmi Note 1TD",
     "redmi note 5a": "Redmi Note 5A",
+    # Apple 设备合并（同系列归入基础型号文件夹）
+    "iphone 6s": "iPhone 6",
+    "iphone 6s plus": "iPhone 6",
+    "iphone 7 plus": "iPhone 7",
     # Apple 内部代号 → 营销名
     "iphone9,1": "iPhone 7",
     "iphone9,3": "iPhone 7",
@@ -220,6 +225,12 @@ MODEL_ALIASES = {
     "pl170,pl171 / vluupl170,pl171": "PL170",
 }
 
+# ── 精确设备标签合并映射 ──
+# key: "{make} {model}".lower()，value: 最终统一设备文件夹名
+EXACT_DEVICE_LABELS = {
+    "spreadtrum sp8810ga": "CoreLogic SAMSUNG",
+}
+
 # ── HUAWEI 型号 → 营销名映射 ──
 HUAWEI_MODEL_NAMES = {
     # P 系列
@@ -241,6 +252,7 @@ HUAWEI_MODEL_NAMES = {
     "bln-al40": "Honor 6X",
     "che1-cl10": "Honor 4X",
     # Nova / Enjoy 系列
+    "jer-an10": "nova 7 Pro",
     "par-al00": "Nova 3",
     "dig-al00": "Enjoy 6S",
     "tit-cl10": "Enjoy 5",
@@ -398,57 +410,47 @@ DEFAULT_TARGET_BRANDS = {
 
 # 从目标设备中排除的特定型号（model 小写匹配）
 # 即使品牌命中 DEFAULT_TARGET_BRANDS，这些型号仍归入"其他设备"
-EXCLUDED_TARGET_MODELS = {
-    "iphone",       # Apple iPhone (无具体型号)
-    "iphone 8",     # Apple iPhone 8
-    "mt7-cl00",     # HUAWEI Mate 7
-    "tit-cl10",     # HUAWEI Enjoy 5
-    "dig-al00",     # HUAWEI Enjoy 6S
-    "bln-al40",     # HUAWEI Honor 6X
-    "nx10",         # Samsung NX10
-    "x6d",          # vivo X6D
-}
+EXCLUDED_TARGET_MODELS: set = set()
 
 # 型号级匹配：make+model 组合精确匹配（小写比较）
 # 格式: "品牌 型号" 或 "品牌_型号"，匹配时用 (make + " " + model).lower() 包含检查
 DEFAULT_TARGET_MODELS = {
-    # 相机
-    "canon eos 700d",
-    "canon eos 550d",
-    "canon eos rp",
-    "canon eos 5d mark ii",
-    "canon eos 5d mark iii",
-    "canon eos 5d mark iv",
-    "sony dsc-tx100",
-    "sony dsc-hx400",
-    "sony dsc-wx10",
-    "sony ilce-7rm2",
-    "nikon d3300",
-    "nikon d3x",
-    "nikon d7100",
-    "nikon d7000",
-    "nikon d70s",
-    "nikon d3100",
-    "nikon d90",
-    "fujifilm x-t20",
-    "panasonic dmc-fh7",
-    "pentax k-50",
-    # 手机
-    "oppo u705t",
-    "oppo finder",
-    "vivo x6d",
-    "vivo x20a",
-    "spreadtrum sp8810ga",
-    "nokia 6120c",
-    "nokia 5233",
-    "meizu m1",
-    "sony ericsson w595c",
     "corelogic samsung",
-    "doov s1",
+    "spreadtrum sp8810ga",
 }
 
 # 合并用于向后兼容（--devices 命令行参数仍按品牌匹配）
 DEFAULT_TARGET_DEVICES = DEFAULT_TARGET_BRANDS
+
+# ── 目标设备标签白名单（精确匹配最终文件夹名，优先级高于品牌/型号匹配） ──
+# 非空时，只有标签在此集合中的设备才归入 All_1/All_2（目标），其余归入 All_4/All_5（其他）
+# 标签匹配不区分大小写
+TARGET_DEVICE_LABELS = {
+    # ── 手机 (All_1) ──
+    "Apple iPhone 6",
+    "Apple iPhone 7",
+    "HUAWEI Honor 8 FRD-AL10",
+    "HUAWEI Honor V30 Pro OXF-AN10",
+    "HUAWEI nova 7 Pro JER-AN10",
+    "HUAWEI P30 ELE-AL00",
+    "HUAWEI P40 ANA-AN00",
+    "Samsung Galaxy S4 GT-I9500",
+    "Samsung PL170",
+    "CoreLogic SAMSUNG",
+    "Xiaomi 12S 2206123SC",
+    "Xiaomi 14 23127PN0CC",
+    "Xiaomi 14 23127PN0CC (wz)",
+    "Xiaomi Mi 1 MiOne",
+    "Xiaomi Mi 6",
+    "Xiaomi Mi 10 Lite M2002J9E",
+    "Xiaomi Mi 11 M2011K2C",
+    "Xiaomi Pad 6 Pro 23046RP50C",
+    "Xiaomi Redmi Note",
+    "Xiaomi Redmi Note 5A",
+    # ── 相机 (All_2) ──
+    "Canon EOS 550D",
+    "Canon EOS RP",
+}
 
 # ── DJI 大疆设备名合并映射 ──
 # EXIF model（小写）→ 统一设备文件夹名

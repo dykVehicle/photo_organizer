@@ -213,10 +213,12 @@ def _parse_date_from_filename(filename: str) -> Optional[datetime]:
 
 
 def _parse_iso_datetime(value: str) -> Optional[datetime]:
-    """解析 ISO 8601 格式（视频常用）: 2024-01-15T10:30:00.000000Z"""
+    """解析 ISO 8601 格式（视频常用）: 2024-01-15T10:30:00.000000Z
+    Z 后缀视为 UTC，自动转换为本地时间。"""
     if not value or value.startswith("0000"):
         return None
     cleaned = value.strip().rstrip("\x00")
+    _IS_UTC_FMT = {"%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"}
     for fmt in (
         "%Y-%m-%dT%H:%M:%S.%fZ",
         "%Y-%m-%dT%H:%M:%SZ",
@@ -230,6 +232,8 @@ def _parse_iso_datetime(value: str) -> Optional[datetime]:
             dt = datetime.strptime(cleaned, fmt)
             if dt.tzinfo is not None:
                 dt = dt.astimezone(tz=None).replace(tzinfo=None)
+            elif fmt in _IS_UTC_FMT:
+                dt = dt.replace(tzinfo=timezone.utc).astimezone(tz=None).replace(tzinfo=None)
             return dt
         except ValueError:
             continue
@@ -518,10 +522,11 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         info.model = (meta.get("model") or "").strip()
 
         ct = meta.get("creation_time", "")
+        video_creation_dt = None
         if ct:
-            dt = _parse_iso_datetime(ct) or _parse_exif_datetime(ct)
-            if dt:
-                info.date_taken = dt
+            video_creation_dt = _parse_iso_datetime(ct) or _parse_exif_datetime(ct)
+            if video_creation_dt:
+                info.date_taken = video_creation_dt
                 info.has_exif_date = True
 
         try:
@@ -530,6 +535,7 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         except (ValueError, TypeError):
             pass
 
+        info.extra["_video_creation"] = video_creation_dt.isoformat() if video_creation_dt else None
         wa = meta.get("writing_application", "")
         if wa:
             info.extra["writing_application"] = wa
@@ -555,15 +561,17 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         tags.get("Image Model", "") or tags.get("Model", "")
     ).strip()
 
-    date_str = (
-        tags.get("EXIF DateTimeOriginal", "")
-        or tags.get("EXIF DateTimeDigitized", "")
-        or tags.get("Image DateTime", "")
-        or tags.get("DateTimeOriginal", "")
-        or tags.get("DateTime", "")
-    )
+    _dto_str = tags.get("EXIF DateTimeOriginal", "") or tags.get("DateTimeOriginal", "")
+    _dtd_str = tags.get("EXIF DateTimeDigitized", "")
+    _idt_str = tags.get("Image DateTime", "") or tags.get("DateTime", "")
+
+    _dto_val = _parse_exif_datetime(_dto_str) if _dto_str else None
+    _dtd_val = _parse_exif_datetime(_dtd_str) if _dtd_str else None
+    _idt_val = _parse_exif_datetime(_idt_str) if _idt_str else None
+
+    date_str = _dto_str or _dtd_str or _idt_str
     if date_str:
-        info.date_taken = _parse_exif_datetime(date_str)
+        info.date_taken = _dto_val or _dtd_val or _idt_val
         info.has_exif_date = info.date_taken is not None
 
     width_tag = tags.get("EXIF ExifImageWidth", "") or tags.get("ExifImageWidth", "")
@@ -575,6 +583,9 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         pass
 
     info.extra = {
+        "_exif_original": _dto_val.isoformat() if _dto_val else None,
+        "_exif_digitized": _dtd_val.isoformat() if _dtd_val else None,
+        "_exif_datetime": _idt_val.isoformat() if _idt_val else None,
         "lens": str(tags.get("EXIF LensModel", "") or tags.get("LensModel", "")),
         "iso": str(tags.get("EXIF ISOSpeedRatings", "") or tags.get("ISOSpeedRatings", "")),
         "focal_length": str(tags.get("EXIF FocalLength", "") or tags.get("FocalLength", "")),
@@ -635,7 +646,7 @@ def _extract_gps(tags) -> str:
 # ── 元数据缓存 ──
 _CACHE_DIR = ".photo_organizer"
 _META_CACHE_FILENAME = "meta_cache.json"
-_META_CACHE_VERSION = 2  # v2: 修复华为等设备 EXIF 日期带中文后缀解析
+_META_CACHE_VERSION = 2  # v2: 兼容升级, extra 中增量添加 _exif_original/_exif_digitized/_exif_datetime/_video_creation
 
 
 def _photo_info_to_dict(info: PhotoInfo) -> dict:
@@ -808,6 +819,10 @@ def read_photo_infos_parallel(
                 try:
                     st = os.stat(fp)
                     if _time_match(entry, st.st_mtime, st.st_ctime) and st.st_size == entry["size"]:
+                        extra = entry.get("info", {}).get("extra", {})
+                        if "_exif_original" not in extra and "_video_creation" not in extra:
+                            to_read.append(i)
+                            continue
                         results[i] = _dict_to_photo_info(fp, entry["info"])
                         cache_hits += 1
                         if progress_callback:

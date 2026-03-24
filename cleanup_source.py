@@ -18,6 +18,7 @@
   # 模式 1：真正删除
   python cleanup_source.py --execute --target-dir "H:\\All_相册_20260307" --source-dirs "E:\\相册_E"
 
+
   # 模式 2：溯源记录（旧模式）
   python cleanup_source.py "H:\\All_相册_20260307\\All_1_目标设备_手机照片\\Apple iPhone 8"
 """
@@ -28,6 +29,10 @@ import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+
+if sys.platform == 'win32':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 

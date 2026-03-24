@@ -27,6 +27,8 @@ from interrupt import is_interrupted
 
 logger = logging.getLogger(__name__)
 
+_TARGET_LABEL_SET: frozenset = frozenset(l.lower() for l in config.TARGET_DEVICE_LABELS) if config.TARGET_DEVICE_LABELS else frozenset()
+
 BUF_SIZE = 1024 * 1024
 CACHE_DIR = ".photo_organizer"
 HASH_CACHE_FILENAME = "hash_cache.json"
@@ -212,12 +214,17 @@ def _build_device_label(info: PhotoInfo) -> str:
         model = alias
         model_lower = model.lower()
 
+    exact_label = config.EXACT_DEVICE_LABELS.get(f"{make_lower} {model_lower}".strip())
+    marketing = None
+
     if not make and not model:
         label = "未知型号"
     else:
         # 4. 按品牌查找营销名
-        marketing = None
-        if "dji" in make_lower:
+        if exact_label:
+            label = exact_label
+            marketing = "__done__"
+        elif "dji" in make_lower:
             merged = config.DJI_MODEL_NAMES.get(model_lower)
             if not merged:
                 writing_app = (info.extra.get("writing_application") or "").lower()
@@ -280,24 +287,17 @@ def _build_device_label(info: PhotoInfo) -> str:
     return label
 
 
-_MIN_REASONABLE_YEAR = 1993
-from datetime import timedelta as _timedelta
-_MAX_REASONABLE_DATE = datetime.now() + _timedelta(days=1)
-
-
-def _is_reasonable_date(dt: datetime) -> bool:
-    return dt.year >= _MIN_REASONABLE_YEAR and dt <= _MAX_REASONABLE_DATE
+from time_utils import (
+    get_true_shooting_time as _get_true_shooting_time,
+    set_file_times as _set_file_times,
+    is_reasonable_date as _is_reasonable_date,
+)
 
 
 def _get_effective_date(info: PhotoInfo, device_type: DeviceType):
-    # 优先级: EXIF 日期 > 文件修改时间 > 文件名日期
-    if info.has_exif_date and info.date_taken:
-        return info.date_taken, True
-    if info.file_modified and _is_reasonable_date(info.file_modified):
-        return info.file_modified, True
-    fname_date = _parse_date_from_filename(os.path.basename(info.filepath))
-    if fname_date:
-        return fname_date, True
+    true_dt = _get_true_shooting_time(info, device_type)
+    if true_dt:
+        return true_dt, True
     return None, False
 
 
@@ -519,6 +519,9 @@ def _prepare_one(
     # 判断是否为目标设备（影响文件夹路由）
     if device_type == DeviceType.UNKNOWN:
         is_target = False
+    elif _TARGET_LABEL_SET:
+        label = _build_device_label(info)
+        is_target = label.lower() in _TARGET_LABEL_SET
     else:
         is_target = is_target_device(info, target_devices) if target_devices else True
 
@@ -770,15 +773,32 @@ def _same_drive(a: str, b: str) -> bool:
     return os.path.splitdrive(a)[0].upper() == os.path.splitdrive(b)[0].upper()
 
 
-def _do_copy(item: _PreparedItem, reuse_index: Optional[Dict[str, str]] = None) -> None:
+
+
+def _fill_time_info(item: _PreparedItem) -> None:
+    """计算真实拍摄时间并存入 record.extra_info（供报告使用）。"""
+    true_dt = _get_true_shooting_time(item.info, item.device_type)
+    if true_dt:
+        from time_utils import parse_extra_dt, build_quarter_str
+        extra = item.info.extra or {}
+        item.record.extra_info["_true_dt"] = true_dt.strftime("%Y-%m-%d %H:%M:%S")
+        item.record.extra_info["_exif_original"] = str(parse_extra_dt(extra, "_exif_original") or "")
+        item.record.extra_info["_exif_digitized"] = str(parse_extra_dt(extra, "_exif_digitized") or "")
+        item.record.extra_info["_exif_datetime"] = str(parse_extra_dt(extra, "_exif_datetime") or "")
+        item.record.extra_info["_video_creation"] = str(parse_extra_dt(extra, "_video_creation") or "")
+        item.record.extra_info["_target_quarter"] = build_quarter_str(true_dt)
+
+
+def _do_copy(item: _PreparedItem, reuse_index: Optional[Dict[str, str]] = None,
+             fix_time: bool = False, move_mode: bool = False,
+             write_exif: bool = False) -> None:
     """
-    阶段 3：复制文件（目录已预建）。
+    阶段 3：复制/移动文件（目录已预建）。
     优先级：
-      1. 源文件与目标同盘 → 直接 shutil.copy2（保留源文件）
-      2. reuse_index 命中且同盘 → os.rename 旧文件到新位置（秒移）
-      3. 跨盘 → _fast_copy
-    注意：源文件不做 rename/move，因为我们不应修改源盘内容。
-    同盘 copy2 走 NTFS 缓存，比跨盘快 10x+。
+      1. reuse_index 命中且同盘 → os.rename 旧文件到新位置（秒移）
+      2. move_mode + 同盘 + 非保护目录 → os.rename（秒移）
+      3. 同盘 → shutil.copy2
+      4. 跨盘 → _fast_copy
     """
     if is_interrupted():
         item.record.status = "error"
@@ -817,7 +837,20 @@ def _do_copy(item: _PreparedItem, reuse_index: Optional[Dict[str, str]] = None) 
 
     if not reused:
         try:
-            if _same_drive(src, dest):
+            if move_mode and _same_drive(src, dest):
+                src_protected = any(
+                    os.path.normcase(src).startswith(os.path.normcase(d) + os.sep)
+                    for d in config.REUSE_PROTECTED_DIRS
+                )
+                if src_protected:
+                    shutil.copy2(src, dest)
+                    item.record.status = "ok"
+                    _append_note(item.record, "同盘复制(保护目录)")
+                else:
+                    os.rename(src, dest)
+                    item.record.status = "ok"
+                    _append_note(item.record, "同盘移动自: " + src)
+            elif _same_drive(src, dest):
                 shutil.copy2(src, dest)
                 item.record.status = "ok"
                 _append_note(item.record, "同盘复制")
@@ -829,6 +862,36 @@ def _do_copy(item: _PreparedItem, reuse_index: Optional[Dict[str, str]] = None) 
         except Exception as e:
             item.record.status = "error"
             item.record.error_msg = str(e)
+
+    if item.record.status == "ok":
+        _fill_time_info(item)
+        if fix_time and item.record.extra_info.get("_true_dt"):
+            from time_utils import set_file_times as _set_ft
+            try:
+                true_dt = datetime.strptime(item.record.extra_info["_true_dt"], "%Y-%m-%d %H:%M:%S")
+                _set_ft(dest, true_dt)
+            except OSError as e:
+                _append_note(item.record, f"设置时间失败: {e}")
+        if write_exif:
+            from meta_writer import write_media_datetime, can_write_meta
+            from time_utils import get_exif_fill_time as _get_fill
+            if can_write_meta(dest):
+                fill_dt = _get_fill(item.info)
+                if fill_dt:
+                    try:
+                        written = write_media_datetime(dest, fill_dt)
+                        if written:
+                            item.record.extra_info["_meta_written"] = f"已写入: {fill_dt:%Y-%m-%d %H:%M:%S}"
+                            _append_note(item.record, f"写入元数据: {fill_dt:%Y-%m-%d %H:%M:%S}")
+                        else:
+                            item.record.extra_info["_meta_written"] = "已有日期,跳过"
+                    except Exception as e:
+                        item.record.extra_info["_meta_written"] = f"写入失败: {e}"
+                        _append_note(item.record, f"元数据写入失败: {e}")
+                else:
+                    item.record.extra_info["_meta_written"] = "无可用时间"
+            else:
+                item.record.extra_info["_meta_written"] = "不支持的格式"
 
 
 def _build_nsfw_dest(item: _PreparedItem) -> str:
@@ -1204,11 +1267,13 @@ def _run_document_detection(items: List[_PreparedItem], detector, max_workers: i
 
     BATCH_SIZE = 48
     CHUNK_SIZE = 12
+
     PREPROCESS_WORKERS = min(max_workers, 6)
     PREFETCH = 4
 
+    from doc_detector import CACHE_MODEL_VERSION as _CMV
     logger.info(
-        f"文档检测 [ensemble-v2]: {len(image_items)} 图片, "
+        f"文档检测 [{_CMV}]: {len(image_items)} 图片, "
         f"缓存命中 {cached_count}, 需检测 {len(need_detect)} "
         f"(batch={BATCH_SIZE}, chunk={CHUNK_SIZE}, "
         f"{PREPROCESS_WORKERS} 进程, prefetch={PREFETCH})"
@@ -1292,7 +1357,7 @@ def _run_document_detection(items: List[_PreparedItem], detector, max_workers: i
         _save_document_cache(cache_path, doc_cache)
 
     doc_found = sum(1 for it in image_items if it.document_score >= detector.threshold)
-    logger.info(f"文档检测完成 [ensemble-v2]: 检出 {doc_found} 个文档图片")
+    logger.info(f"文档检测完成 [{_CMV}]: 检出 {doc_found} 个文档图片")
 
 
 def copy_photos_parallel(
@@ -1307,6 +1372,9 @@ def copy_photos_parallel(
     nsfw_detector=None,
     nsfw_copy: bool = False,
     doc_detector=None,
+    fix_time: bool = False,
+    move_mode: bool = False,
+    write_exif: bool = False,
 ) -> OrganizeResult:
     """
     多阶段并行整理：
@@ -1517,6 +1585,8 @@ def copy_photos_parallel(
     # 只将**输出目录内**的已有文件加入 seen_hashes（防止重复运行时产生 _po 后缀）
     # 输出目录外的文件保留在 reuse_index 中供同盘移动复用
     seen_hashes: Dict[str, str] = {}  # hash → 首个文件路径
+    _inplace_fix_time: List[_PreparedItem] = []  # 已就位但需修复时间的文件
+    _inplace_write_meta: List[_PreparedItem] = []  # 已就位且需写入元数据的文件
     if reuse_index:
         output_root = os.path.normcase(config.REPORT_DIR) + os.sep
         in_output = 0
@@ -1571,7 +1641,7 @@ def copy_photos_parallel(
                 and config.DEST_DOCUMENT):
             item.record.destination = _build_document_dest(item)
 
-        # DJI 路由：DJI 文件重定向到 DJI 专属目录
+        # DJI 路由
         if not _src_frozen and item.is_dji and config.DEST_DJI:
             item.record.destination = _build_dji_dest_path(item)
 
@@ -1594,13 +1664,22 @@ def copy_photos_parallel(
                 seen_hashes[item.file_hash] = item.info.filepath
             item.record.status = "ok"
             item.needs_copy = False
+            _fill_time_info(item)
+            if fix_time and item.record.extra_info.get("_true_dt"):
+                _inplace_fix_time.append(item)
+            if write_exif:
+                _inplace_write_meta.append(item)
             if item.is_dji:
                 dji_accepted.append(item)
             continue
 
+        _is_self_move = False
         if item.file_hash in seen_hashes:
             existing = seen_hashes[item.file_hash]
-            if is_nsfw and nsfw_copy and nsfw_prefix and not os.path.normcase(existing).startswith(nsfw_prefix):
+            _is_self_move = os.path.normcase(existing) == os.path.normcase(item.info.filepath)
+            if _is_self_move:
+                pass
+            elif is_nsfw and nsfw_copy and nsfw_prefix and not os.path.normcase(existing).startswith(nsfw_prefix):
                 pass
             else:
                 item.record.status = "skipped_dup"
@@ -1608,7 +1687,7 @@ def copy_photos_parallel(
                 item.needs_copy = False
                 continue
 
-        seen_hashes[item.file_hash] = item.record.destination if (is_nsfw and nsfw_copy) else item.info.filepath
+        seen_hashes[item.file_hash] = item.record.destination if ((is_nsfw and nsfw_copy) or _is_self_move) else item.info.filepath
 
         resolved = _resolve_conflict(item.record.destination, assigned_dests)
         item.record.destination = resolved
@@ -1616,6 +1695,8 @@ def copy_photos_parallel(
 
         if item.is_dji:
             dji_accepted.append(item)
+
+        _fill_time_info(item)
 
         if dry_run:
             item.record.status = "dry_run"
@@ -1715,7 +1796,7 @@ def copy_photos_parallel(
                   bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}] {postfix}") as pbar:
             pool = ThreadPoolExecutor(max_workers=copy_workers)
             try:
-                futures = {pool.submit(_do_copy, item, reuse_index): item for item in to_copy}
+                futures = {pool.submit(_do_copy, item, reuse_index, fix_time, move_mode, write_exif): item for item in to_copy}
                 for future in _interruptible_as_completed(futures):
                     item = futures[future]
                     try:
@@ -1757,6 +1838,161 @@ def copy_photos_parallel(
                 write_speed = write_mb / elapsed_total if elapsed_total > 0 else 0
                 parts.append(f"写入复制: {write_count} 个 ({write_mb:.0f}MB, {write_speed:.1f}MB/s)")
             logger.info(", ".join(parts))
+
+    # ── 已就位文件时间修复（fix_time 且文件无需复制的情况） ──
+    if _inplace_fix_time and not dry_run:
+        from time_utils import set_file_times as _set_ft
+        _ft_ok = 0
+        _ft_err = 0
+        for item in _inplace_fix_time:
+            try:
+                true_dt = datetime.strptime(item.record.extra_info["_true_dt"], "%Y-%m-%d %H:%M:%S")
+                _set_ft(item.info.filepath, true_dt)
+                _ft_ok += 1
+            except Exception as e:
+                _ft_err += 1
+                _append_note(item.record, f"设置时间失败: {e}")
+        logger.info(f"已就位文件时间修复: {_ft_ok} 成功, {_ft_err} 失败 (共 {len(_inplace_fix_time)} 个)")
+
+    # ── 已就位文件元数据写入（write_exif 且文件无需复制的情况） ──
+    if _inplace_write_meta:
+        from meta_writer import write_media_datetime, can_write_meta
+        from time_utils import get_exif_fill_time as _get_fill
+        import time as _time_mod
+        import json as _json_mod
+
+        _ew_ok, _ew_skip, _ew_err, _ew_no_time, _ew_cached = 0, 0, 0, 0, 0
+        _ew_total_all = len(_inplace_write_meta)
+
+        # ── 加载元数据写入缓存（跳过已处理文件） ──
+        _dest_drv = os.path.splitdrive(config.DEST_CAMERA or config.REPORT_DIR)[0]
+        _mw_cache_dir = os.path.join(_dest_drv + os.sep, CACHE_DIR) if _dest_drv else (
+            os.path.join(config.REPORT_DIR, CACHE_DIR) if config.REPORT_DIR else "")
+        _mw_cache_path = os.path.join(_mw_cache_dir, "meta_write_cache.json") if _mw_cache_dir else ""
+        _mw_cache: dict = {}
+        if _mw_cache_path and os.path.isfile(_mw_cache_path):
+            try:
+                with open(_mw_cache_path, "r") as _f:
+                    _mw_cache = _json_mod.load(_f)
+            except Exception:
+                pass
+
+        # ── 预过滤：跳过不支持/无时间/已缓存，减少实际 I/O ──
+        _ew_pending: list = []
+        for item in _inplace_write_meta:
+            fp = item.info.filepath
+            if not can_write_meta(fp):
+                _ew_skip += 1
+                item.record.extra_info["_meta_written"] = "不支持的格式"
+                continue
+            fp_key = os.path.normcase(fp)
+            try:
+                _cur_sz = os.path.getsize(fp)
+            except OSError:
+                _cur_sz = 0
+            if fp_key in _mw_cache and _mw_cache[fp_key] == _cur_sz:
+                _ew_cached += 1
+                item.record.extra_info["_meta_written"] = "已处理(缓存)"
+                continue
+            fill_dt = _get_fill(item.info)
+            if not fill_dt:
+                _ew_no_time += 1
+                item.record.extra_info["_meta_written"] = "无可用时间"
+                _mw_cache[fp_key] = _cur_sz
+                continue
+            if dry_run:
+                _ew_ok += 1
+                item.record.extra_info["_meta_written"] = f"将写入: {fill_dt:%Y-%m-%d %H:%M:%S}"
+                _mw_cache[fp_key] = _cur_sz
+                continue
+            _ew_pending.append((item, fp, fill_dt, fp_key))
+
+        _ew_pending.sort(key=lambda x: x[1])
+        _ew_need = len(_ew_pending)
+
+        if dry_run:
+            logger.info(f"元数据写入(dry-run): {_ew_ok} 成功, {_ew_skip} 跳过, "
+                        f"{_ew_no_time} 无可用时间, 0 失败 "
+                        f"(共 {_ew_total_all} 个, 缓存跳过 {_ew_cached})")
+        elif _ew_need > 0:
+            logger.info(f"元数据写入: {_ew_need} 个待处理, "
+                        f"{_ew_cached} 缓存跳过, {_ew_skip} 不支持, {_ew_no_time} 无时间 "
+                        f"(共 {_ew_total_all} 个)")
+
+            _meta_workers = min(6, max(2, os.cpu_count() or 4))
+            _ew_start = _time_mod.time()
+            _ew_done = 0
+
+            def _meta_write_task(fp_and_dt):
+                _fp, _dt = fp_and_dt
+                try:
+                    return write_media_datetime(_fp, _dt), None
+                except Exception as _e:
+                    return False, _e
+
+            with ThreadPoolExecutor(max_workers=_meta_workers) as _mw_pool:
+                _mw_futures = {
+                    _mw_pool.submit(_meta_write_task, (fp, fill_dt)): (item, fp, fill_dt, fp_key)
+                    for item, fp, fill_dt, fp_key in _ew_pending
+                }
+                _ew_save_interval = max(1, min(500, _ew_need // 10))
+                for _fut in _interruptible_as_completed(_mw_futures):
+                    _item, _fp, _fill_dt, _fp_key = _mw_futures[_fut]
+                    try:
+                        _written, _exc = _fut.result()
+                    except Exception as _e:
+                        _written, _exc = False, _e
+                    try:
+                        _new_sz = os.path.getsize(_fp)
+                    except OSError:
+                        _new_sz = 0
+                    if _exc:
+                        _ew_err += 1
+                        _item.record.extra_info["_meta_written"] = f"写入失败: {_exc}"
+                        _append_note(_item.record, f"元数据写入失败: {_exc}")
+                    elif _written:
+                        _ew_ok += 1
+                        _item.record.extra_info["_meta_written"] = f"已写入: {_fill_dt:%Y-%m-%d %H:%M:%S}"
+                        _append_note(_item.record, f"写入元数据: {_fill_dt:%Y-%m-%d %H:%M:%S}")
+                        try:
+                            _new_sz = os.path.getsize(_fp)
+                        except OSError:
+                            pass
+                    else:
+                        _ew_skip += 1
+                        _item.record.extra_info["_meta_written"] = "已有日期,跳过"
+                    _mw_cache[_fp_key] = _new_sz
+                    _ew_done += 1
+                    if _ew_done % max(1, _ew_need // 20) == 0 or _ew_done == _ew_need:
+                        _elapsed = _time_mod.time() - _ew_start
+                        _rate = _ew_done / _elapsed if _elapsed > 0 else 0
+                        logger.info(f"元数据写入进度: {_ew_done}/{_ew_need} "
+                                    f"({_ew_done * 100 // _ew_need}%, "
+                                    f"{_rate:.1f}个/s, 已耗时 {_elapsed:.0f}s)")
+                    if _mw_cache_path and _ew_done % _ew_save_interval == 0:
+                        try:
+                            os.makedirs(os.path.dirname(_mw_cache_path), exist_ok=True)
+                            with open(_mw_cache_path, "w") as _f:
+                                _json_mod.dump(_mw_cache, _f)
+                        except Exception:
+                            pass
+
+            logger.info(f"元数据写入(执行): {_ew_ok} 成功, {_ew_skip} 跳过, "
+                        f"{_ew_no_time} 无可用时间, {_ew_err} 失败 "
+                        f"(共 {_ew_total_all} 个, 缓存跳过 {_ew_cached})")
+        else:
+            logger.info(f"元数据写入: 无需处理 ({_ew_cached} 缓存跳过, "
+                        f"{_ew_skip} 不支持, {_ew_no_time} 无时间, 共 {_ew_total_all} 个)")
+
+        # ── 保存元数据写入缓存 ──
+        if _mw_cache_path and _mw_cache:
+            try:
+                os.makedirs(os.path.dirname(_mw_cache_path), exist_ok=True)
+                with open(_mw_cache_path, "w") as _f:
+                    _json_mod.dump(_mw_cache, _f)
+                logger.info(f"元数据写入缓存已保存: {len(_mw_cache)} 条 → {_mw_cache_path}")
+            except Exception:
+                pass
 
     # 删除目标盘上的重复文件（同哈希多余副本，无论是否有新文件要复制）
     # 保护目录中的文件不删除
