@@ -17,7 +17,7 @@ import sys
 import time
 from datetime import datetime
 
-if sys.platform == 'win32':
+if sys.platform == 'win32' and hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
     sys.stderr.reconfigure(encoding='utf-8')
 
@@ -91,7 +91,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="试运行模式，不实际复制文件")
     p.add_argument("--verbose", "-v", action="store_true", help="显示详细日志")
     p.add_argument("--fix-po", action="store_true",
-                   help="修复之前错误产生的 _po 后缀文件（重命名回原始名称）")
+                   help="修复之前错误产生的 _po 后缀文件（默认只读预览，加 --execute 才实际执行）")
+    p.add_argument("--execute", action="store_true", default=False,
+                   help="配合 --fix-po 使用，显式确认执行改名与重复清理")
+    p.add_argument(
+        "--reuse-dirs", nargs="+", default=None,
+        help="可选：显式指定可用于同盘复用的历史相册目录（默认仅复制不移走原文件，加 --move 且全文件校验后才秒移）",
+    )
 
     p.add_argument("--fix-time", action="store_true", default=False,
                    help="复制后修正文件时间戳为真实拍摄时间（默认关闭，可单独用 fix_timestamps.py 执行）")
@@ -344,23 +350,11 @@ def _generate_time_fix_reports(result, report_dir, logger):
 _ctrl_c_count = 0
 
 
-def _force_exit_after(seconds: int):
-    """守护线程：等待指定秒数后强制退出"""
-    import threading as _th
-    def _bomb():
-        import time as _t
-        _t.sleep(seconds)
-        print(f"\n{seconds}秒内未正常退出，强制终止。")
-        os._exit(130)
-    t = _th.Thread(target=_bomb, daemon=True)
-    t.start()
-
-
 def _install_ctrl_c_handler():
     """
     Ctrl+C handler（Windows 兼容）：
-      第一次：设置中断标志 + 启动 5 秒强制退出定时器
-      第二次：立即 os._exit
+      第一次：设置中断标志，让工作线程与子进程优雅收尾并安全落盘缓存
+      第二次：立即 os._exit 强制退出
     """
     def _handler(signum, frame):
         global _ctrl_c_count
@@ -369,8 +363,7 @@ def _install_ctrl_c_handler():
         if _ctrl_c_count >= 2:
             print("\n再次 Ctrl+C，强制退出。")
             os._exit(130)
-        print("\n收到 Ctrl+C，正在停止...（再按一次强制退出）")
-        _force_exit_after(5)
+        print("\n收到 Ctrl+C，正在优雅停止并保存已完成进度...（再按一次强制退出）")
         raise KeyboardInterrupt
     signal.signal(signal.SIGINT, _handler)
 
@@ -387,7 +380,7 @@ def main() -> None:
 
     if args.fix_po:
         from organizer import restore_po_files
-        restore_po_files(root_dir)
+        restore_po_files(root_dir, execute=args.execute and not args.dry_run)
         return
 
     # 解析目标设备列表
@@ -505,6 +498,7 @@ def main() -> None:
                 media_files,
                 max_workers=workers,
                 progress_callback=lambda: pbar.update(1),
+                dry_run=args.dry_run,
             )
 
         exif_time = time.time() - t1
@@ -543,6 +537,9 @@ def main() -> None:
             fix_time=args.fix_time,
             move_mode=args.move,
             write_exif=args.write_exif,
+            output_root=root_dir,
+            reuse_dirs=args.reuse_dirs,
+            explicit_devices=bool(args.devices),
         )
 
         for record in result.records:

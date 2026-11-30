@@ -196,13 +196,25 @@ def _get_true_shooting_time_fresh(filepath: str, device_type: DeviceType) -> Tup
 
 
 def _infer_device_type(filepath: str) -> DeviceType:
-    """从文件路径推断设备类型（All_1_ = PHONE, All_2_ = CAMERA, else UNKNOWN）"""
-    norm = os.path.normcase(filepath)
-    parts = norm.split(os.sep)
+    """基于 config 目录常量推断设备类型（零硬编码，完整覆盖 All_4_其他设备_手机照片）。"""
+    import config as _cfg
+    phone_dirs = {
+        _cfg.DEST_PHONE_NAME.lower(),
+        _cfg.DEST_TARGET_PHONE_NAME.lower(),
+        _cfg.DEST_OTHER_PHONE_NAME.lower(),
+    }
+    camera_dirs = {
+        _cfg.DEST_CAMERA_NAME.lower(),
+        _cfg.DEST_TARGET_CAMERA_NAME.lower(),
+        _cfg.DEST_OTHER_CAMERA_NAME.lower(),
+        _cfg.DEST_DJI_NAME.lower(),
+        _cfg.DEST_DJI_COPYALL_NAME.lower(),
+    }
+    parts = [p.lower() for p in os.path.normpath(filepath).split(os.sep)]
     for p in parts:
-        if p.startswith("all_1_"):
+        if p in phone_dirs:
             return DeviceType.PHONE
-        if p.startswith("all_2_") or p.startswith("all_3_") or p.startswith("all_5_"):
+        if p in camera_dirs:
             return DeviceType.CAMERA
     return DeviceType.UNKNOWN
 
@@ -219,17 +231,6 @@ def _compute_new_quarter_path(filepath: str, true_dt: datetime) -> Optional[str]
                 changed = True
             break
     return os.sep.join(parts) if changed else None
-
-
-def _resolve_conflict(dest: str) -> str:
-    if not os.path.exists(dest):
-        return dest
-    base, ext = os.path.splitext(dest)
-    for n in range(1, 10000):
-        candidate = f"{base}_po{n}{ext}"
-        if not os.path.exists(candidate):
-            return candidate
-    return dest
 
 
 def scan_and_report(scan_dirs: List[str], apply: bool = False,
@@ -376,57 +377,47 @@ def scan_and_report(scan_dirs: List[str], apply: bool = False,
             continue
 
         if apply:
+            from hashing import safe_move_no_overwrite
+            from meta_writer import (
+                EXIF_EXTENSIONS as _EXIF_EXTS,
+                PNG_EXTENSIONS as _PNG_EXTS,
+                VIDEO_EXTENSIONS as _VID_EXTS,
+                write_media_datetime,
+            )
+
             dest = fp
             if need_path and new_path:
-                os.makedirs(os.path.dirname(new_path), exist_ok=True)
-                final_path = _resolve_conflict(new_path)
                 try:
-                    os.rename(fp, final_path)
-                    dest = final_path
-                except OSError:
-                    try:
-                        shutil.move(fp, final_path)
-                        dest = final_path
-                    except Exception as e:
-                        logger.warning(f"移动失败: {fp} → {final_path}: {e}")
-                        stats["errors"] += 1
-                        continue
+                    dest, _ = safe_move_no_overwrite(
+                        fp, os.path.dirname(new_path), os.path.basename(new_path)
+                    )
+                except Exception as e:
+                    logger.warning(f"移动失败: {fp} → {new_path}: {e}")
+                    stats["errors"] += 1
+                    continue
 
-            if need_time:
+            # 严格先补写元数据，再修文件 mtime/ctime（防止写元数据覆盖时间戳）
+            should_write_meta = (
+                (write_exif and ext in (_EXIF_EXTS | _PNG_EXTS))
+                or (write_video_meta and ext in _VID_EXTS)
+            )
+            if should_write_meta:
+                try:
+                    write_media_datetime(dest, true_dt)
+                except Exception as e:
+                    logger.warning(f"写入元数据失败: {dest}: {e}")
+                    stats["errors"] += 1
+
+            if need_time or should_write_meta:
                 try:
                     _set_file_times(dest, true_dt)
                 except Exception as e:
                     logger.warning(f"设置时间失败: {dest}: {e}")
                     stats["errors"] += 1
 
-            if write_exif and ext in {".jpg", ".jpeg", ".tif", ".tiff"}:
-                try:
-                    _write_exif_datetime(dest, true_dt)
-                except Exception as e:
-                    logger.debug(f"写入EXIF失败: {dest}: {e}")
-
-    save_all_caches()
+    if apply:
+        save_all_caches()
     return stats
-
-
-def _write_exif_datetime(filepath: str, dt: datetime) -> None:
-    """使用 piexif 写入 DateTimeOriginal（仅 JPEG/TIFF）"""
-    try:
-        import piexif
-    except ImportError:
-        logger.warning("piexif 未安装，跳过 EXIF 写入。安装: pip install piexif")
-        return
-    dt_str = dt.strftime("%Y:%m:%d %H:%M:%S")
-    try:
-        exif_dict = piexif.load(filepath)
-    except Exception:
-        exif_dict = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}}
-
-    exif_dict["Exif"][piexif.ExifIFD.DateTimeOriginal] = dt_str.encode()
-    if not exif_dict["Exif"].get(piexif.ExifIFD.DateTimeDigitized):
-        exif_dict["Exif"][piexif.ExifIFD.DateTimeDigitized] = dt_str.encode()
-    exif_bytes = piexif.dump(exif_dict)
-    piexif.insert(exif_bytes, filepath)
 
 
 def print_report(stats: Dict, apply: bool) -> None:

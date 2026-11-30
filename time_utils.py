@@ -8,15 +8,27 @@
 """
 
 import ctypes as _ctypes
+import logging
 import os
 from datetime import datetime, timedelta
 from typing import Dict, Optional
 
-from exif_reader import PhotoInfo, _parse_date_from_filename
 from classifier import DeviceType
+from exif_reader import PhotoInfo, _parse_date_from_filename
+from hashing import to_long_path
+
+logger = logging.getLogger(__name__)
 
 MIN_REASONABLE_YEAR = 1993
-MAX_REASONABLE_DATE = datetime.now() + timedelta(days=1)
+
+
+def _max_reasonable_date() -> datetime:
+    """动态计算时间上限，避免跨日长任务因导入期冻结常量导致误过滤。"""
+    return datetime.now() + timedelta(days=1)
+
+
+# 兼容旧外部引用
+MAX_REASONABLE_DATE = _max_reasonable_date()
 
 CAMERA_RESET_DATES = frozenset({
     datetime(2000, 1, 1, 0, 0, 0),
@@ -38,7 +50,7 @@ def is_likely_reset_date(dt: datetime, fname_date: Optional[datetime] = None) ->
 
 
 def is_reasonable_date(dt: datetime) -> bool:
-    return dt.year >= MIN_REASONABLE_YEAR and dt <= MAX_REASONABLE_DATE
+    return dt.year >= MIN_REASONABLE_YEAR and dt <= _max_reasonable_date()
 
 
 def parse_extra_dt(extra: Optional[Dict], key: str) -> Optional[datetime]:
@@ -61,17 +73,13 @@ def _select_best_time(
     device_type: DeviceType,
     fname_date: Optional[datetime] = None,
 ) -> Optional[datetime]:
-    """核心决策函数：从候选 dict 中按优先级选取最佳时间。
-
-    candidates 的 key 约定:
-      exif_original, exif_digitized, video_creation (直接信任源)
-      exif_datetime, mtime, ctime, filename (回退候选)
-    """
+    """核心决策函数：从候选 dict 中按优先级选取最佳时间。"""
     min_year = 2000 if device_type != DeviceType.UNKNOWN else MIN_REASONABLE_YEAR
+    max_dt = _max_reasonable_date()
 
     def _is_valid(dt: Optional[datetime]) -> bool:
         return (dt is not None
-                and dt.year >= min_year and dt <= MAX_REASONABLE_DATE
+                and dt.year >= min_year and dt <= max_dt
                 and not is_likely_reset_date(dt, fname_date))
 
     for trust_key in ("exif_original", "exif_digitized", "video_creation"):
@@ -88,9 +96,7 @@ def _select_best_time(
 
 
 def get_true_shooting_time(info: PhotoInfo, device_type: DeviceType) -> Optional[datetime]:
-    """从 PhotoInfo（含缓存的 extra 字段）获取真实拍摄时间。
-    供 organizer.py 使用。
-    """
+    """从 PhotoInfo（含缓存的 extra 字段）获取真实拍摄时间。"""
     fname_date = _parse_date_from_filename(os.path.basename(info.filepath))
     extra = info.extra if info.extra else {}
 
@@ -104,7 +110,7 @@ def get_true_shooting_time(info: PhotoInfo, device_type: DeviceType) -> Optional
     if info.file_modified:
         candidates["mtime"] = info.file_modified
     try:
-        candidates["ctime"] = datetime.fromtimestamp(os.stat(info.filepath).st_ctime)
+        candidates["ctime"] = datetime.fromtimestamp(os.stat(to_long_path(info.filepath)).st_ctime)
     except OSError:
         pass
 
@@ -115,9 +121,7 @@ def get_true_shooting_time_from_candidates(
     candidates: Dict[str, Optional[datetime]],
     device_type: DeviceType,
 ) -> Optional[datetime]:
-    """从候选 dict（缓存/fresh read 获取）获取真实拍摄时间。
-    供 fix_timestamps.py 使用。
-    """
+    """从候选 dict（缓存/fresh read 获取）获取真实拍摄时间。"""
     fname_date = candidates.get("filename")
     return _select_best_time(candidates, device_type, fname_date)
 
@@ -131,28 +135,18 @@ def build_quarter_str(dt: datetime) -> str:
     return f"{dt.year}-Q{q}-M{months}"
 
 
-def _datetime_to_filetime(dt: datetime) -> '_ctypes.wintypes.FILETIME':
-    """将 datetime 转换为 Windows FILETIME (100ns intervals since 1601-01-01 UTC)"""
-    import ctypes.wintypes
-    epoch_diff = 116444736000000000
-    ts = int(dt.timestamp() * 10_000_000) + epoch_diff
-    ft = ctypes.wintypes.FILETIME()
-    ft.dwLowDateTime = ts & 0xFFFFFFFF
-    ft.dwHighDateTime = (ts >> 32) & 0xFFFFFFFF
-    return ft
-
-
 def get_exif_fill_time(info: PhotoInfo) -> Optional[datetime]:
-    """用于 EXIF 填充场景的时间选择：文件名日期 > ctime > None（不用 mtime）。"""
+    """用于 EXIF 填充场景的时间选择：文件名日期 > ctime > None（绝不用普通 mtime）。"""
+    max_dt = _max_reasonable_date()
     fname_date = _parse_date_from_filename(os.path.basename(info.filepath))
     if (fname_date and fname_date.year >= MIN_REASONABLE_YEAR
-            and fname_date <= MAX_REASONABLE_DATE
+            and fname_date <= max_dt
             and not is_likely_reset_date(fname_date)):
         return fname_date
     try:
-        ctime = datetime.fromtimestamp(os.stat(info.filepath).st_ctime)
+        ctime = datetime.fromtimestamp(os.stat(to_long_path(info.filepath)).st_ctime)
         if (ctime.year >= MIN_REASONABLE_YEAR
-                and ctime <= MAX_REASONABLE_DATE
+                and ctime <= max_dt
                 and not is_likely_reset_date(ctime)):
             return ctime
     except OSError:
@@ -160,27 +154,77 @@ def get_exif_fill_time(info: PhotoInfo) -> Optional[datetime]:
     return None
 
 
+if os.name == "nt":
+    import ctypes.wintypes as _wintypes
+
+    _kernel32 = _ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _CreateFileW = _kernel32.CreateFileW
+    _CreateFileW.argtypes = [
+        _wintypes.LPCWSTR,
+        _wintypes.DWORD,
+        _wintypes.DWORD,
+        _ctypes.c_void_p,
+        _wintypes.DWORD,
+        _wintypes.DWORD,
+        _wintypes.HANDLE,
+    ]
+    _CreateFileW.restype = _wintypes.HANDLE
+
+    _SetFileTime = _kernel32.SetFileTime
+    _SetFileTime.argtypes = [
+        _wintypes.HANDLE,
+        _ctypes.POINTER(_wintypes.FILETIME),
+        _ctypes.POINTER(_wintypes.FILETIME),
+        _ctypes.POINTER(_wintypes.FILETIME),
+    ]
+    _SetFileTime.restype = _wintypes.BOOL
+
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [_wintypes.HANDLE]
+    _CloseHandle.restype = _wintypes.BOOL
+
+    _INVALID_HANDLE_VALUE = _wintypes.HANDLE(-1).value
+    _FILE_WRITE_ATTRIBUTES = 0x00000100
+    _FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    _OPEN_EXISTING = 3
+    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+
+    def _datetime_to_filetime(dt: datetime) -> "_wintypes.FILETIME":
+        """将 datetime 转换为 Windows FILETIME (100ns intervals since 1601-01-01 UTC)"""
+        epoch_diff = 116444736000000000
+        ts = int(dt.timestamp() * 10_000_000) + epoch_diff
+        ft = _wintypes.FILETIME()
+        ft.dwLowDateTime = ts & 0xFFFFFFFF
+        ft.dwHighDateTime = (ts >> 32) & 0xFFFFFFFF
+        return ft
+
+
 def set_file_times(filepath: str, dt: datetime) -> None:
-    """设置文件的 mtime 和 Windows ctime（创建时间），不修改 atime"""
+    """设置文件的 mtime 和 Windows ctime（创建时间），不修改 atime。"""
+    long_fp = to_long_path(filepath)
     ts = dt.timestamp()
-    cur_atime = os.stat(filepath).st_atime
-    os.utime(filepath, (cur_atime, ts))
+    cur_atime = os.stat(long_fp).st_atime
+    os.utime(long_fp, (cur_atime, ts))
     if os.name == "nt":
+        handle = _CreateFileW(
+            long_fp,
+            _FILE_WRITE_ATTRIBUTES,
+            _FILE_SHARE_ALL,
+            None,
+            _OPEN_EXISTING,
+            _FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        if not handle or handle == _INVALID_HANDLE_VALUE:
+            err = _ctypes.get_last_error()
+            logger.warning("CreateFileW 设置创建时间失败 (err=%d): %s", err, filepath)
+            return
         try:
-            kernel32 = _ctypes.windll.kernel32
-            GENERIC_WRITE = 0x40000000
-            OPEN_EXISTING = 3
-            FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-            handle = kernel32.CreateFileW(
-                filepath, GENERIC_WRITE, 0, None, OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS, None,
-            )
-            if handle == -1 or handle == _ctypes.c_void_p(-1).value:
-                return
-            try:
-                ft = _datetime_to_filetime(dt)
-                kernel32.SetFileTime(handle, _ctypes.byref(ft), None, None)
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            pass
+            ft = _datetime_to_filetime(dt)
+            ok = _SetFileTime(handle, _ctypes.byref(ft), None, None)
+            if not ok:
+                err = _ctypes.get_last_error()
+                logger.warning("SetFileTime 设置创建时间失败 (err=%d): %s", err, filepath)
+        finally:
+            _CloseHandle(handle)

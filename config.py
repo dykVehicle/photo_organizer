@@ -165,10 +165,23 @@ PHONE_BRANDS = {
 }
 
 SONY_PHONE_MODEL_KEYWORDS = {
-    "xperia",
+    "xperia", "so-", "xq-", "lt26", "lt28", "c6603", "c6903", "d6503", "e6653", "f8332",
 }
 
-AMBIGUOUS_BRANDS = {"sony", "sony corporation"}
+AMBIGUOUS_BRANDS = {"sony", "sony corporation", "sony mobile"}
+
+# 跨品类型号覆盖：部分手机品牌曾生产卡片数码相机（model 小写子串匹配 → 归为 CAMERA）
+CAMERA_MODEL_OVERRIDES = {
+    "pl170", "pl171", "wb150", "wb250", "nx100", "nx300", "nx1000", "ex2f", "st65", "es95",
+}
+
+# ── 文件名设备推断规则（数据驱动配置区，业务代码零硬编码）──
+# 每条规则: {"pattern": 正则表达式（忽略大小写匹配去扩展名或完整文件名）, "make": 品牌, "model": 型号}
+FILENAME_DEVICE_RULES = [
+    {"pattern": r"^(?:c360_|http_imgload)", "make": "Xiaomi", "model": "MiOne"},
+    {"pattern": r"^SDC\d{5}$", "make": "Samsung", "model": "PL170"},
+    {"pattern": r"^P\d{6,8}$", "make": "Olympus", "model": ""},
+]
 
 # ── Make 名称规范化（key: make.lower().strip(), value: 显示名称）──
 MAKE_NORMALIZE = {

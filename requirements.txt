@@ -1,3 +1,4 @@
+# 核心必装依赖
 exifread>=3.0.0
 Pillow>=10.0.0
 pillow-heif>=0.16.0
@@ -5,6 +6,12 @@ tqdm>=4.66.0
 jinja2>=3.1.0
 static-ffmpeg>=2.5
 xxhash>=3.0.0
-# NSFW 检测可选依赖（--nsfw 启用时需要）:
-# pip install onnxruntime-gpu huggingface-hub   # 有 NVIDIA GPU
-# pip install onnxruntime huggingface-hub        # 无 GPU
+piexif>=1.1.3
+numpy>=1.24.0
+
+# 开发与自动化测试依赖
+pytest>=8.0.0
+
+# 可选 AI / GPU 依赖（按需启用 --nsfw / --document / --face）:
+# pip install onnxruntime-gpu opencv-python-headless nudenet insightface scikit-learn>=1.3
+# 无 NVIDIA GPU 时可将 onnxruntime-gpu 替换为 onnxruntime

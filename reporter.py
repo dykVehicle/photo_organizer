@@ -8,99 +8,25 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Dict, List, Optional, Set
 
-from jinja2 import Template
+from jinja2 import Environment
 
+import config
 from organizer import CopyRecord, OrganizeResult
 
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# 扫描目录树构建 & HTML 渲染
-# ---------------------------------------------------------------------------
+def _safe_json_for_script(obj) -> str:
+    """将对象序列化为可安全嵌入 <script> 标签的 JSON，转义 </、<>、& 及行分隔符防止 XSS/标签闭合。"""
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
-def _build_scan_tree(records: list, scan_dirs: Optional[List[str]]) -> list:
-    """从源文件路径构建目录树结构 [{name, total_count, children}, ...]。"""
-    dir_counts: Dict[str, int] = defaultdict(int)
-    for r in records:
-        folder = os.path.normpath(os.path.dirname(r.source))
-        dir_counts[folder] += 1
-
-    roots = [os.path.normpath(d) for d in (scan_dirs or [])]
-    if not roots:
-        drives: set = set()
-        for folder in dir_counts:
-            drives.add(folder.split(os.sep)[0] + os.sep)
-        roots = sorted(drives)
-
-    def _sum_subtree(node_dict: dict) -> int:
-        total = 0
-        for info in node_dict.values():
-            total += info["own"] + _sum_subtree(info["children"])
-        return total
-
-    def _to_list(node_dict: dict) -> list:
-        items = []
-        for name in sorted(node_dict):
-            info = node_dict[name]
-            subtotal = info["own"] + _sum_subtree(info["children"])
-            items.append({
-                "name": name,
-                "total_count": subtotal,
-                "children": _to_list(info["children"]),
-            })
-        return items
-
-    tree = []
-    for root_path in roots:
-        trie: dict = {}
-        root_own = 0
-        for folder, count in dir_counts.items():
-            if not folder.lower().startswith(root_path.lower()):
-                continue
-            rel = os.path.relpath(folder, root_path)
-            if rel == ".":
-                root_own = count
-                continue
-            parts = rel.split(os.sep)
-            node = trie
-            for i, part in enumerate(parts):
-                if part not in node:
-                    node[part] = {"children": {}, "own": 0}
-                if i == len(parts) - 1:
-                    node[part]["own"] = count
-                node = node[part]["children"]
-
-        root_total = root_own + _sum_subtree(trie)
-        tree.append({
-            "name": root_path,
-            "total_count": root_total,
-            "children": _to_list(trie),
-        })
-    return tree
-
-
-def _render_tree_html(nodes: list, depth: int = 0) -> str:
-    """递归渲染目录树为嵌套 <details>/<ul> HTML。"""
-    if not nodes:
-        return ""
-    html = '<ul class="dir-tree">'
-    for node in nodes:
-        html += "<li>"
-        if node["children"]:
-            open_attr = " open" if depth < 1 else ""
-            html += (
-                f'<details{open_attr}>'
-                f'<summary>{node["name"]}/ '
-                f'<span class="fc">({node["total_count"]})</span></summary>'
-            )
-            html += _render_tree_html(node["children"], depth + 1)
-            html += "</details>"
-        else:
-            html += f'{node["name"]}/ <span class="fc">({node["total_count"]})</span>'
-        html += "</li>"
-    html += "</ul>"
-    return html
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -233,62 +159,104 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <tbody id="dtBody"></tbody>
     </table>
     </div>
+    <div id="pagerBar" style="display:flex;align-items:center;gap:12px;margin-top:10px;font-size:.85rem;color:var(--muted);">
+      <button type="button" id="btnPrev" onclick="goPage(-1)">上一页</button>
+      <span id="pageInfo">第 1 / 1 页</span>
+      <button type="button" id="btnNext" onclick="goPage(1)">下一页</button>
+      <label>每页
+        <select id="pageSizeSel" onchange="changePageSize()">
+          <option value="100">100</option>
+          <option value="200" selected>200</option>
+          <option value="500">500</option>
+        </select> 条
+      </label>
+    </div>
   </section>
 </div>
 
 <script>
-var DATA={{ records_json }};
-var COLS=[1,2,3,4,5,6,7,8,9];
-var allRows=[];
-(function buildRows(){
+var DATA={{ records_json | safe }};
+var PAGE_SIZE=200;
+var curPage=1;
+var filteredIdx=[];
+var MEDIA_MAP={video:'视频',photo:'照片',companion:'伴随文件'};
+
+function _rowCols(r){
+  return [
+    '',
+    r[1]||'',
+    r[2]||'-',
+    r[3]||'',
+    MEDIA_MAP[r[4]]||r[4]||'照片',
+    r[5]||'',
+    r[6]||'-',
+    r[7]||'',
+    r[9]||'',
+    r[10]||''
+  ];
+}
+
+function _mkTd(text, cls){
+  var td=document.createElement('td');
+  if(cls)td.className=cls;
+  td.textContent=text;
+  return td;
+}
+
+function renderPage(){
+  var tbody=document.getElementById('dtBody');
+  while(tbody.firstChild)tbody.removeChild(tbody.firstChild);
+  var totalMatched=filteredIdx.length;
+  var totalPages=Math.max(1,Math.ceil(totalMatched/PAGE_SIZE));
+  if(curPage>totalPages)curPage=totalPages;
+  if(curPage<1)curPage=1;
+  var start=(curPage-1)*PAGE_SIZE;
+  var end=Math.min(start+PAGE_SIZE,totalMatched);
   var frag=document.createDocumentFragment();
-  for(var i=0;i<DATA.length;i++){
-    var r=DATA[i],tr=document.createElement('tr');
-    tr._d=[
-      '',
-      r[1],
-      r[2]||'-',
-      r[3],
-      r[4]==='video'?'视频':'照片',
-      r[5],
-      r[6]||'-',
-      r[7],
-      r[9],
-      r[10]
-    ];
-    tr.innerHTML='<td>'+(i+1)+'</td><td>'+tr._d[1]+'</td><td>'+tr._d[2]+'</td>'
-      +'<td><span class="badge badge-'+r[3]+'">'+r[3]+'</span></td>'
-      +'<td class="'+(r[4]==='video'?'media-video':'media-photo')+'">'+tr._d[4]+'</td>'
-      +'<td>'+tr._d[5]+'</td><td>'+tr._d[6]+'</td><td>'+tr._d[7]+'</td>'
-      +'<td class="status-'+r[8]+'">'+tr._d[8]+'</td><td>'+tr._d[9]+'</td>';
-    allRows.push(tr);
+  for(var k=start;k<end;k++){
+    var idx=filteredIdx[k];
+    var r=DATA[idx];
+    var d=_rowCols(r);
+    var tr=document.createElement('tr');
+    tr.appendChild(_mkTd(String(idx+1)));
+    tr.appendChild(_mkTd(d[1]));
+    tr.appendChild(_mkTd(d[2]));
+    var tdType=document.createElement('td');
+    var sp=document.createElement('span');
+    sp.className='badge badge-'+(r[3]||'unknown');
+    sp.textContent=d[3];
+    tdType.appendChild(sp);
+    tr.appendChild(tdType);
+    tr.appendChild(_mkTd(d[4], r[4]==='video'?'media-video':'media-photo'));
+    tr.appendChild(_mkTd(d[5]));
+    tr.appendChild(_mkTd(d[6]));
+    tr.appendChild(_mkTd(d[7]));
+    tr.appendChild(_mkTd(d[8], 'status-'+(r[8]||'')));
+    tr.appendChild(_mkTd(d[9]));
     frag.appendChild(tr);
   }
-  document.getElementById('dtBody').appendChild(frag);
-  document.getElementById('matchInfo').textContent='显示 '+DATA.length+' / '+DATA.length+' 条';
-})();
+  tbody.appendChild(frag);
+  document.getElementById('matchInfo').textContent='匹配 '+totalMatched+' / '+DATA.length+' 条 (当前页 '+(totalMatched?start+1:0)+'-'+end+')';
+  document.getElementById('pageInfo').textContent='第 '+curPage+' / '+totalPages+' 页';
+  document.getElementById('btnPrev').disabled=(curPage<=1);
+  document.getElementById('btnNext').disabled=(curPage>=totalPages);
+}
 
-(function buildDataLists(){
-  var colSets={};
-  for(var c=1;c<=9;c++)colSets[c]={};
-  for(var i=0;i<allRows.length;i++){
-    var d=allRows[i]._d;
-    for(var c=1;c<=9;c++){
-      var v=d[c];
-      if(v&&v!=='-')colSets[c][v]=1;
-    }
-  }
-  var skip={1:500,2:500};
-  for(var c=1;c<=9;c++){
-    var keys=Object.keys(colSets[c]);
-    if(skip[c]&&keys.length>skip[c])continue;
-    var dl=document.createElement('datalist');dl.id='dl'+c;
-    keys.sort();
-    for(var j=0;j<Math.min(keys.length,200);j++){
-      var o=document.createElement('option');o.value=keys[j];dl.appendChild(o);
-    }
-    document.body.appendChild(dl);
-  }
+function goPage(delta){
+  curPage+=delta;
+  renderPage();
+}
+
+function changePageSize(){
+  PAGE_SIZE=parseInt(document.getElementById('pageSizeSel').value,10)||200;
+  curPage=1;
+  renderPage();
+}
+
+(function initTable(){
+  filteredIdx=new Array(DATA.length);
+  for(var i=0;i<DATA.length;i++)filteredIdx[i]=i;
+  renderPage();
 })();
 
 var _timer=null;
@@ -301,19 +269,20 @@ function _applyFilter(){
   var filters=[];
   inputs.forEach(function(inp){
     var v=inp.value.trim().toLowerCase();
-    if(v)filters.push({col:parseInt(inp.dataset.col),val:v});
+    if(v)filters.push({col:parseInt(inp.dataset.col,10),val:v});
   });
-  var shown=0;
-  for(var i=0;i<allRows.length;i++){
-    var tr=allRows[i],vis=true;
+  filteredIdx=[];
+  for(var i=0;i<DATA.length;i++){
+    var d=_rowCols(DATA[i]);
+    var vis=true;
     for(var j=0;j<filters.length;j++){
       var f=filters[j];
-      if(tr._d[f.col].toLowerCase().indexOf(f.val)<0){vis=false;break;}
+      if(String(d[f.col]).toLowerCase().indexOf(f.val)<0){vis=false;break;}
     }
-    tr.style.display=vis?'':'none';
-    if(vis)shown++;
+    if(vis)filteredIdx.push(i);
   }
-  document.getElementById('matchInfo').textContent='显示 '+shown+' / '+DATA.length+' 条';
+  curPage=1;
+  renderPage();
 }
 </script>
 </body>
@@ -334,6 +303,13 @@ DTYPE_LABELS = {
     "camera": "相机",
     "phone": "手机",
     "unknown": "未识别",
+    "dji_companion": "伴随文件",
+}
+
+MEDIA_LABELS = {
+    "photo": "照片",
+    "video": "视频",
+    "companion": "伴随文件",
 }
 
 
@@ -343,25 +319,6 @@ def _human_size(size_bytes: int) -> str:
             return f"{size_bytes:.1f} {unit}"
         size_bytes /= 1024
     return f"{size_bytes:.1f} TB"
-
-
-def _prepare_record(r: CopyRecord) -> dict:
-    status_class, status_label = STATUS_LABELS.get(r.status, ("err", r.status))
-    return {
-        "source": r.source,
-        "destination": r.destination,
-        "device_type": r.device_type,
-        "media_type": r.media_type,
-        "dtype_label": DTYPE_LABELS.get(r.device_type, "未识别"),
-        "make": r.make,
-        "model": r.model,
-        "date_taken": r.date_taken,
-        "size_display": _human_size(r.file_size),
-        "status_class": status_class,
-        "status_label": status_label,
-        "file_hash": r.file_hash,
-        "dup_of": r.dup_of,
-    }
 
 
 def _record_to_js_array(r: CopyRecord) -> list:
@@ -487,8 +444,9 @@ def generate_report(
                 "size_display": _human_size(r.file_size),
             })
 
-    # ── 生成 HTML ──
-    template = Template(HTML_TEMPLATE)
+    # ── 生成 HTML（强制开启 autoescape=True，JSON 安全转义） ──
+    env = Environment(autoescape=True)
+    template = env.from_string(HTML_TEMPLATE)
     html_content = template.render(
         timestamp=timestamp_display,
         target_devices_display=target_display,
@@ -507,7 +465,7 @@ def generate_report(
         device_stats=device_stats,
         source_folders=source_folders,
         dup_records=dup_records,
-        records_json=json.dumps(records_js, ensure_ascii=False),
+        records_json=_safe_json_for_script(records_js),
         records=result.records,
     )
 
@@ -528,7 +486,7 @@ def generate_report(
         for i, r in enumerate(result.records, 1):
             writer.writerow([
                 i, r.source, r.destination, DTYPE_LABELS.get(r.device_type, r.device_type),
-                "视频" if r.media_type == "video" else "照片",
+                MEDIA_LABELS.get(r.media_type, r.media_type),
                 r.make, r.model, r.date_taken, r.file_size,
                 "是" if r.has_exif_date else "否",
                 STATUS_LABELS.get(r.status, ("", r.status))[1],

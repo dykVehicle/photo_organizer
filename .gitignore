@@ -8,8 +8,15 @@ __pycache__/
 dist/
 build/
 .cursor/
+.pytest_cache/
 
-# 临时/调试脚本
-# _*.py
+# 临时/调试脚本与一次性输出产物
+_*.py
+temp_output/
+_audit_*.csv
+fix_timestamps_*.csv
+move_report.csv
+verify_*.csv
+_regression_*.csv
 
 # 模型二进制文件通过 Git LFS 管理（见 .gitattributes）

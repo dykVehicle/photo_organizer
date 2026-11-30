@@ -38,6 +38,10 @@ def check_dependencies():
     except ImportError:
         missing.append("onnxruntime")
     try:
+        import cv2  # noqa: F401
+    except ImportError:
+        missing.append("opencv-python-headless")
+    try:
         from sklearn.cluster import HDBSCAN  # noqa: F401
     except ImportError:
         try:
@@ -47,7 +51,7 @@ def check_dependencies():
     if missing:
         raise ImportError(
             f"人脸识别需要额外依赖: {', '.join(missing)}\n"
-            "请执行: pip install insightface onnxruntime-gpu scikit-learn"
+            "请执行: pip install insightface onnxruntime-gpu opencv-python-headless scikit-learn"
         )
 
 
@@ -152,8 +156,8 @@ def _save_clustering_cache(path: str, fingerprint: str,
         logger.debug("聚类缓存保存失败: %s", e)
 
 
-def _compute_fingerprint(file_hashes: List[str]) -> str:
-    combined = "\n".join(sorted(file_hashes))
+def _compute_fingerprint(file_hashes: List[str], min_cluster_size: int = 2) -> str:
+    combined = f"min_cluster_size={min_cluster_size}\n" + "\n".join(sorted(file_hashes))
     return hashlib.sha256(combined.encode()).hexdigest()[:32]
 
 
@@ -164,6 +168,12 @@ class FaceAnalyzer:
         self._app = None
         self._det_size = det_size
         self._min_face_size = min_face_size
+
+    def close(self) -> None:
+        """释放 InsightFace ONNX 会话及显存。"""
+        import gc
+        self._app = None
+        gc.collect()
 
     def _ensure_model(self):
         if self._app is not None:
@@ -223,11 +233,13 @@ class FaceAnalyzer:
         hash_to_path: Dict[str, str],
         cache_path: str,
         max_workers: int = 4,
+        dry_run: bool = False,
     ) -> Dict[str, List[np.ndarray]]:
         """批量提取嵌入: {file_hash: [embedding1, ...]}
 
-        双缓冲流水线：多线程读图 + 串行 GPU 推理。
-        支持缓存命中跳过。
+        安全保障：
+        - 读图失败或推理异常绝不写入 no_face=True 毒化缓存；
+        - dry_run=True 时绝不向正式缓存落盘。
         """
         self._ensure_model()
 
@@ -278,51 +290,56 @@ class FaceAnalyzer:
                     for fut in futs:
                         fhash, fpath, img = fut.result()
                         if img is None:
-                            cache_entries[fhash] = {"faces": [], "no_face": True}
-                        else:
-                            try:
-                                faces = self._app.get(img)
-                            except Exception:
-                                faces = []
+                            # 读图失败绝不写入 no_face=True 毒化缓存
+                            pbar.update(1)
+                            continue
+                        try:
+                            faces = self._app.get(img)
+                        except Exception as e:
+                            # 推理异常绝不写入 no_face=True 毒化缓存
+                            logger.debug("人脸推理异常（不缓存）%s: %s", fpath, e)
+                            pbar.update(1)
+                            continue
 
-                            face_list = []
-                            embs = []
-                            for face in faces:
-                                if face.det_score < 0.5 or face.embedding is None:
-                                    continue
-                                bbox = tuple(int(x) for x in face.bbox)
-                                w = bbox[2] - bbox[0]
-                                h = bbox[3] - bbox[1]
-                                if w < self._min_face_size or h < self._min_face_size:
-                                    continue
-                                emb = face.embedding.astype(np.float32)
-                                embs.append(emb)
-                                face_list.append({
-                                    "bbox": list(bbox),
-                                    "embedding": _emb_to_b64(emb),
-                                    "score": round(float(face.det_score), 3),
-                                })
-                                new_faces_total += 1
+                        face_list = []
+                        embs = []
+                        for face in faces:
+                            if face.det_score < 0.5 or face.embedding is None:
+                                continue
+                            bbox = tuple(int(x) for x in face.bbox)
+                            w = bbox[2] - bbox[0]
+                            h = bbox[3] - bbox[1]
+                            if w < self._min_face_size or h < self._min_face_size:
+                                continue
+                            emb = face.embedding.astype(np.float32)
+                            embs.append(emb)
+                            face_list.append({
+                                "bbox": list(bbox),
+                                "embedding": _emb_to_b64(emb),
+                                "score": round(float(face.det_score), 3),
+                            })
+                            new_faces_total += 1
 
-                            cache_entries[fhash] = {
-                                "faces": face_list,
-                                "no_face": len(face_list) == 0,
-                            }
-                            if embs:
-                                embeddings_map[fhash] = embs
+                        cache_entries[fhash] = {
+                            "faces": face_list,
+                            "no_face": len(face_list) == 0,
+                        }
+                        if embs:
+                            embeddings_map[fhash] = embs
 
                         pbar.update(1)
                         processed_since_save += 1
 
-                        if processed_since_save >= _CACHE_SAVE_INTERVAL:
+                        if not dry_run and processed_since_save >= _CACHE_SAVE_INTERVAL:
                             _save_embedding_cache(cache_path, cache_entries)
                             processed_since_save = 0
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
-        _save_embedding_cache(cache_path, cache_entries)
+        if not dry_run:
+            _save_embedding_cache(cache_path, cache_entries)
         logger.info("人脸检测完成: 新检测 %d 张, 发现 %d 张人脸, 缓存总计 %d 条",
-                     need_detect, new_faces_total, len(cache_entries))
+                    need_detect, new_faces_total, len(cache_entries))
 
         return embeddings_map
 
@@ -331,6 +348,7 @@ class FaceAnalyzer:
         embeddings_map: Dict[str, List[np.ndarray]],
         min_cluster_size: int = 2,
         cache_path: str = "",
+        dry_run: bool = False,
     ) -> Tuple[List[PersonCluster], List[str]]:
         """HDBSCAN 聚类: {hash: [emb...]} → ([PersonCluster], outlier_hashes)"""
 
@@ -347,7 +365,7 @@ class FaceAnalyzer:
             return [], []
 
         file_hashes_with_faces = list(embeddings_map.keys())
-        fingerprint = _compute_fingerprint(file_hashes_with_faces)
+        fingerprint = _compute_fingerprint(file_hashes_with_faces, min_cluster_size=min_cluster_size)
 
         if cache_path:
             cached = _load_clustering_cache(cache_path)
@@ -357,7 +375,7 @@ class FaceAnalyzer:
                 for c in cached.get("clusters", []):
                     clusters.append(PersonCluster(
                         person_id=c["person_id"],
-                        face_count=len(c["file_hashes"]),
+                        face_count=c.get("face_count", len(c["file_hashes"])),
                         file_hashes=c["file_hashes"],
                         centroid=_b64_to_emb(c["centroid"]),
                     ))
@@ -404,7 +422,8 @@ class FaceAnalyzer:
         for cid in sorted(cluster_map.keys()):
             items = cluster_map[cid]
             file_hashes = list(dict.fromkeys(fhash for fhash, _ in items))
-            indices = [idx for idx, (fh, fi) in enumerate(all_labels) if fh in set(file_hashes)]
+            # 修复多人合照质心混入他人嵌入 Bug：仅对该簇实际命中的人脸嵌入求均值
+            indices = [idx for idx, lbl in enumerate(labels) if lbl == cid]
             centroid = X_norm[indices].mean(axis=0).astype(np.float32)
             person_id = f"人物_{cid + 1:03d}"
             clusters.append(PersonCluster(
@@ -420,7 +439,7 @@ class FaceAnalyzer:
         n_outliers = sum(1 for l in labels if l == -1)
         logger.info("聚类完成: %d 个人物, %d 个离群人脸, 耗时 %.1fs", n_clusters, n_outliers, elapsed)
 
-        if cache_path:
+        if cache_path and not dry_run:
             _save_clustering_cache(cache_path, fingerprint, clusters, outlier_hashes)
             logger.info("聚类缓存已保存: %s", cache_path)
 
@@ -459,10 +478,11 @@ class FaceAnalyzer:
                     continue
 
                 link_name = os.path.basename(src_path)
-                link_path = os.path.join(person_dir, link_name)
-                link_path = _resolve_link_conflict(link_path)
+                link_path, already_linked = _resolve_link_conflict(
+                    os.path.join(person_dir, link_name), src_path
+                )
 
-                if not dry_run:
+                if not dry_run and not already_linked:
                     os.makedirs(person_dir, exist_ok=True)
                     try:
                         os.link(src_path, link_path)
@@ -470,7 +490,7 @@ class FaceAnalyzer:
                         try:
                             os.symlink(src_path, link_path)
                         except OSError as e:
-                            logger.debug("硬链接/符号链接失败 %s → %s: %s", src_path, link_path, e)
+                            logger.warning("硬链接/符号链接失败 %s → %s: %s", src_path, link_path, e)
                             continue
 
                 result.total_links += 1
@@ -534,9 +554,12 @@ class FaceAnalyzer:
         if not hash_to_path:
             return FaceAlbumResult()
 
-        # F.2+F.3 人脸检测 + 嵌入提取（带缓存）
+        # F.2+F.3 人脸检测 + 嵌入提取（带缓存；dry_run 绝不写正式缓存；结束释放显存）
         emb_cache_path = os.path.join(cache_dir, "face_embedding_cache.json")
-        embeddings_map = self.extract_all(hash_to_path, emb_cache_path, max_workers)
+        try:
+            embeddings_map = self.extract_all(hash_to_path, emb_cache_path, max_workers, dry_run=dry_run)
+        finally:
+            self.close()
 
         if not embeddings_map:
             logger.info("未检测到任何人脸")
@@ -550,7 +573,7 @@ class FaceAnalyzer:
         # F.4 HDBSCAN 聚类
         cluster_cache_path = os.path.join(cache_dir, "face_clustering_cache.json")
         clusters, outlier_hashes = self.cluster(
-            embeddings_map, min_cluster_size, cluster_cache_path
+            embeddings_map, min_cluster_size, cluster_cache_path, dry_run=dry_run
         )
 
         if not clusters:
@@ -569,26 +592,24 @@ class FaceAnalyzer:
 # ── 工具函数 ──
 
 def _read_image_for_insightface(filepath: str) -> Optional[np.ndarray]:
-    """读取图片为 BGR numpy 数组（兼容中文路径）"""
-    try:
-        with open(filepath, "rb") as f:
-            data = np.frombuffer(f.read(), np.uint8)
-        import cv2
-        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-        return img
-    except Exception as e:
-        logger.debug("图片读取失败 %s: %s", filepath, e)
-        return None
+    """读取图片为 BGR numpy 数组（兼容中文路径与 HEIC/HEIF 自动解码）"""
+    from pipeline_ai import read_bgr_image
+    return read_bgr_image(filepath)
 
 
-def _resolve_link_conflict(link_path: str) -> str:
-    """硬链接同名冲突处理"""
+def _resolve_link_conflict(link_path: str, src_path: str = "") -> Tuple[str, bool]:
+    """硬链接同名冲突处理：若已有目标与 src_path 是同一物理文件则返回 (path, True) 实现重跑幂等。"""
+    from hashing import is_same_physical_file
     if not os.path.exists(link_path):
-        return link_path
+        return link_path, False
+    if src_path and is_same_physical_file(src_path, link_path):
+        return link_path, True
     base, ext = os.path.splitext(link_path)
     counter = 1
     while True:
         new_path = f"{base}_f{counter}{ext}"
         if not os.path.exists(new_path):
-            return new_path
+            return new_path, False
+        if src_path and is_same_physical_file(src_path, new_path):
+            return new_path, True
         counter += 1

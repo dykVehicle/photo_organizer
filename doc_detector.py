@@ -69,15 +69,8 @@ def _open_image(filepath: str, target_size: int) -> Optional[Image.Image]:
     ext = os.path.splitext(filepath)[1].lower()
     if ext in _RAW_EXTENSIONS:
         return None
-    try:
-        img = Image.open(filepath)
-        if ext in (".jpg", ".jpeg") and hasattr(img, "draft"):
-            img.draft("RGB", (target_size, target_size))
-            img.load()
-        return img.convert("RGB")
-    except Exception as e:
-        logger.debug("文档检测: 无法打开 %s: %s", filepath, e)
-        return None
+    from pipeline_ai import open_pil_rgb
+    return open_pil_rgb(filepath, draft_size=(target_size, target_size))
 
 
 def preprocess_chunk(filepaths: list) -> list:
@@ -163,6 +156,13 @@ class DocumentDetector:
         self._input_name_a = ""
         self._input_name_b = ""
 
+    def close(self) -> None:
+        """释放双模型 ONNX Session 及显存。"""
+        import gc
+        self._sess_a = None
+        self._sess_b = None
+        gc.collect()
+
     def _ensure_model(self):
         if self._sess_a is not None:
             return
@@ -186,8 +186,8 @@ class DocumentDetector:
                     self._input_name_a = sa.get_inputs()[0].name
                     self._input_name_b = sb.get_inputs()[0].name
                     logger.info(
-                        "文档检测: GPU (CUDA) 双模型集成 [ensemble-v1], 阈值 %.2f",
-                        self.threshold,
+                        "文档检测: GPU (CUDA) 双模型集成 [%s], 阈值 %.2f",
+                        CACHE_MODEL_VERSION, self.threshold,
                     )
                     return
                 del sa, sb
@@ -209,7 +209,7 @@ class DocumentDetector:
         self._input_name_b = self._sess_b.get_inputs()[0].name
         self._use_gpu = False
         logger.info(
-            "文档检测: CPU 双模型集成 [ensemble-v1], 阈值 %.2f", self.threshold,
+            "文档检测: CPU 双模型集成 [%s], 阈值 %.2f", CACHE_MODEL_VERSION, self.threshold,
         )
 
     def run_batch_inference(
@@ -239,8 +239,10 @@ class DocumentDetector:
 
         t = threading.Thread(target=_infer_b, daemon=True)
         t.start()
-        out_a = self._sess_a.run(None, {self._input_name_a: batch_a})
-        t.join()
+        try:
+            out_a = self._sess_a.run(None, {self._input_name_a: batch_a})
+        finally:
+            t.join()
         if err_holder[0]:
             raise err_holder[0]
 

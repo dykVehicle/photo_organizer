@@ -1,26 +1,14 @@
-"""
-清理源盘重复文件脚本
+"""清理源盘重复文件脚本。
 
 两种模式：
-  模式 1（哈希比对，推荐）：指定目标目录 + 源目录，直接哈希比对找重复
+  模式 1（哈希比对，推荐）：指定目标目录 + 源目录，两级哈希比对找重复
   模式 2（溯源记录）：指定目标目录，从 filelist.txt 读取源路径匹配
 
-安全机制：
-  1. 默认 dry-run 模式，不实际删除
-  2. 删除前必须哈希验证（目标文件 == 源文件）
-  3. H 盘文件永远不会被删除
-  4. 每个源目录生成 _cleanup_log_{timestamp}.txt 记录
-
-用法：
-  # 模式 1：哈希比对（推荐）— 扫描源目录，与目标目录哈希比对
-  python cleanup_source.py --target-dir "H:\\All_相册_20260307" --source-dirs "E:\\相册_E" "G:\\相册_G"
-
-  # 模式 1：真正删除
-  python cleanup_source.py --execute --target-dir "H:\\All_相册_20260307" --source-dirs "E:\\相册_E"
-
-
-  # 模式 2：溯源记录（旧模式）
-  python cleanup_source.py "H:\\All_相册_20260307\\All_1_目标设备_手机照片\\Apple iPhone 8"
+安全机制（四重门禁）：
+  1. 默认试运行预览模式，不实际删除或移动任何文件，不修改源/目标目录。
+  2. 严格禁止源目录与目标目录相同或父子重叠，拒绝任何指向同一物理文件（含硬链接）的删除。
+  3. 遵守 config.REUSE_PROTECTED_DIRS 保护目录规则（不再硬编码盘符）。
+  4. 快哈希命中后必须实时确认目标文件存在并通过 full_file_hash 全文件二次校验，才允许删除或移入隔离目录。
 """
 
 import argparse
@@ -29,22 +17,13 @@ import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
-if sys.platform == 'win32':
-    sys.stdout.reconfigure(encoding='utf-8')
-    sys.stderr.reconfigure(encoding='utf-8')
+if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-import json
-import time
-
-try:
-    import xxhash
-    _USE_XXHASH = True
-except ImportError:
-    import hashlib
-    _USE_XXHASH = False
 
 try:
     from tqdm import tqdm
@@ -52,27 +31,27 @@ try:
 except ImportError:
     _HAS_TQDM = False
 
-HASH_SAMPLE_SIZE = 16 * 1024
-PROTECTED_DRIVE = "H:"
+import config
+from cache_store import (
+    load_hash_cache,
+    lookup_hash_entry,
+    make_hash_entry,
+    save_hash_cache_merged,
+)
+from hashing import (
+    fast_hash,
+    files_identical_full,
+    is_same_physical_file,
+    is_subpath,
+    normalize_path,
+    paths_overlap,
+    safe_move_no_overwrite,
+    to_long_path,
+)
+
 CACHE_DIR = ".photo_organizer"
 HASH_CACHE_FILENAME = "hash_cache.json"
 SRC_HASH_CACHE_FILENAME = "src_hash_cache.json"
-_HASH_CACHE_VERSION = 2
-
-
-def _file_fast_hash(filepath: str, file_size: int) -> str:
-    if _USE_XXHASH:
-        h = xxhash.xxh3_64()
-    else:
-        h = hashlib.md5()
-    h.update(file_size.to_bytes(8, "little"))
-    with open(filepath, "rb") as f:
-        head = f.read(HASH_SAMPLE_SIZE)
-        h.update(head)
-        if file_size > HASH_SAMPLE_SIZE * 2:
-            f.seek(-HASH_SAMPLE_SIZE, 2)
-            h.update(f.read())
-    return h.hexdigest()
 
 
 def _human_size(size) -> str:
@@ -84,360 +63,329 @@ def _human_size(size) -> str:
     return f"{size:.1f}TB"
 
 
-def _is_protected(filepath: str) -> bool:
-    return filepath.upper().startswith(PROTECTED_DRIVE.upper())
+def _is_protected(filepath: str, protected_dirs: Optional[List[str]] = None) -> bool:
+    dirs = protected_dirs if protected_dirs is not None else list(config.REUSE_PROTECTED_DIRS)
+    return any(is_subpath(filepath, d) for d in dirs if d)
 
 
-def _time_match(entry: dict, mtime: float, ctime: float = 0.0) -> bool:
-    tol = 0.01
-    cached_mtime = entry.get("mtime", 0.0)
-    cached_ctime = entry.get("ctime", 0.0)
-    candidates = [t for t in (cached_mtime, cached_ctime) if t > 0]
-    for cur in (mtime, ctime):
-        if cur <= 0:
-            continue
-        for ref in candidates:
-            if abs(cur - ref) < tol:
-                return True
-    return False
-
-
-def _load_hash_cache(cache_path: str) -> dict:
-    try:
-        with open(cache_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if data.get("version") != _HASH_CACHE_VERSION:
-            return {}
-        return data.get("entries", {})
-    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
-        return {}
-
-
-def _save_hash_cache(cache_path: str, entries: dict) -> None:
-    data = {"version": _HASH_CACHE_VERSION, "entries": entries}
-    tmp = cache_path + ".tmp"
-    try:
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, cache_path)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def _get_cache_for_drive(drive_letter: str) -> str:
-    cache_dir = os.path.join(drive_letter + os.sep, CACHE_DIR)
-    try:
-        os.makedirs(cache_dir, exist_ok=True)
-    except OSError:
+def _get_cache_for_drive(drive_letter: str, is_target: bool = False) -> str:
+    if not drive_letter:
         return ""
-    return os.path.join(cache_dir, SRC_HASH_CACHE_FILENAME)
+    cache_dir = os.path.join(drive_letter + os.sep, CACHE_DIR)
+    fname = HASH_CACHE_FILENAME if is_target else SRC_HASH_CACHE_FILENAME
+    return os.path.join(cache_dir, fname)
 
 
-def _hash_with_cache(filepath: str, cache_entries: dict) -> tuple:
-    """返回 (hash, mtime, ctime, cache_hit)。优先从缓存命中。"""
+def _hash_with_cache(filepath: str, cache_entries: dict) -> Tuple[Optional[str], int, float, float, bool]:
+    """返回 (hash, size, mtime, ctime, cache_hit)。"""
+    long_fp = to_long_path(filepath)
     try:
-        st = os.stat(filepath)
+        st = os.stat(long_fp)
         fsize = st.st_size
         mtime = st.st_mtime
         ctime = st.st_ctime
     except OSError:
-        return None, 0, 0, False
+        return None, 0, 0.0, 0.0, False
 
-    cached = cache_entries.get(filepath)
-    if cached and cached.get("size") == fsize and _time_match(cached, mtime, ctime):
-        return cached["hash"], mtime, ctime, True
+    cached_hash = lookup_hash_entry(cache_entries, filepath, fsize, mtime)
+    if cached_hash:
+        return cached_hash, fsize, mtime, ctime, True
 
     try:
-        h = _file_fast_hash(filepath, fsize)
-        return h, mtime, ctime, False
+        h, _ = fast_hash(filepath, fsize)
+        return h, fsize, mtime, ctime, False
     except OSError:
-        return None, 0, 0, False
+        return None, fsize, mtime, ctime, False
 
 
-# ═══════════════════════════════════════════════════════════════
-# 模式 1：哈希直接比对（推荐）
-# ═══════════════════════════════════════════════════════════════
+def _scan_media_files(directory: str) -> List[str]:
+    """扫描目录下所有媒体文件，排除系统排除目录、缓存目录及人物硬链接相册。"""
+    excluded = {d.lower() for d in config.EXCLUDED_DIRS}
+    excluded.add(CACHE_DIR.lower())
+    if config.DEST_FACE_ALBUM_NAME:
+        excluded.add(config.DEST_FACE_ALBUM_NAME.lower())
 
-def _scan_media_files(directory: str):
-    """扫描目录下所有媒体文件，返回文件路径列表"""
-    from config import MEDIA_EXTENSIONS
-    files = []
-    for dirpath, _, filenames in os.walk(directory):
+    files: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [d for d in dirnames if d.lower() not in excluded]
         for f in filenames:
-            if os.path.splitext(f)[1].lower() in MEDIA_EXTENSIONS:
+            if os.path.splitext(f)[1].lower() in config.MEDIA_EXTENSIONS:
                 files.append(os.path.join(dirpath, f))
     return files
 
 
-def _build_target_hash_index(target_dir: str, workers: int = 8):
-    """扫描目标目录，建立 hash → filepath 索引（支持缓存加速）"""
+def _build_target_hash_index(
+    target_dir: str,
+    workers: int = 8,
+    save_cache: bool = True,
+) -> Dict[str, List[str]]:
+    """扫描目标目录，建立 fast_hash -> [filepath, ...] 索引（支持多候选防快哈希碰撞误漏）。"""
     print(f"扫描目标目录: {target_dir}")
     files = _scan_media_files(target_dir)
     print(f"  目标文件数: {len(files)}")
 
-    drv = os.path.splitdrive(target_dir)[0].upper()
-    cache_path = _get_cache_for_drive(drv) if drv else ""
-    cache_entries = _load_hash_cache(cache_path) if cache_path else {}
-    if cache_entries:
-        print(f"  已加载哈希缓存: {len(cache_entries)} 条")
+    drv = os.path.splitdrive(os.path.abspath(target_dir))[0].upper()
+    cache_path = _get_cache_for_drive(drv, is_target=True) if drv else ""
+    cache_entries = load_hash_cache(cache_path) if cache_path else {}
 
-    hash_index = {}
-    new_entries = dict(cache_entries)
-    errors = 0
+    hash_index: Dict[str, List[str]] = defaultdict(list)
+    updated_entries: Dict[str, dict] = {}
     cache_hits = 0
+    computed = 0
+    errors = 0
 
-    if _HAS_TQDM:
-        pbar = tqdm(total=len(files), desc="目标哈希", unit="个")
-    else:
-        pbar = None
-
-    def _hash_one(fp):
-        return fp, *_hash_with_cache(fp, cache_entries)
+    def _process(fp: str):
+        h, sz, mtime, ctime, hit = _hash_with_cache(fp, cache_entries)
+        return fp, h, sz, mtime, ctime, hit
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_hash_one, fp): fp for fp in files}
-        for fut in as_completed(futures):
-            try:
-                fp, h, mtime, ctime, hit = fut.result()
-                if h:
-                    if h not in hash_index:
-                        hash_index[h] = fp
-                    if hit:
-                        cache_hits += 1
-                    else:
-                        new_entries[fp] = {"hash": h, "mtime": mtime, "size": os.path.getsize(fp)}
-                        if ctime:
-                            new_entries[fp]["ctime"] = ctime
+        futures = [pool.submit(_process, fp) for fp in files]
+        iterator = as_completed(futures)
+        if _HAS_TQDM:
+            iterator = tqdm(iterator, total=len(files), desc="目标哈希", unit="个")
+        for fut in iterator:
+            fp, h, sz, mtime, ctime, hit = fut.result()
+            if h:
+                hash_index[h].append(fp)
+                if hit:
+                    cache_hits += 1
                 else:
-                    errors += 1
-            except Exception:
+                    computed += 1
+                    updated_entries[fp] = make_hash_entry(h, sz, mtime, ctime)
+            else:
                 errors += 1
-            if pbar:
-                pbar.update(1)
 
-    if pbar:
-        pbar.close()
+    if save_cache and cache_path and updated_entries:
+        save_hash_cache_merged(cache_path, updated_entries)
 
-    if cache_path and len(new_entries) > len(cache_entries):
-        _save_hash_cache(cache_path, new_entries)
-        added = len(new_entries) - len(cache_entries)
-        print(f"  哈希缓存已更新: +{added} 条, 总计 {len(new_entries)} 条")
-
-    print(f"  唯一哈希数: {len(hash_index)}, 缓存命中: {cache_hits}, 新计算: {len(files)-cache_hits-errors}, 错误: {errors}")
+    print(f"  唯一哈希数: {len(hash_index)}, 缓存命中: {cache_hits}, 新计算: {computed}, 错误: {errors}")
     return hash_index
 
 
-def cleanup_by_hash(target_dir: str, source_dirs: list, execute: bool = False, workers: int = 8):
-    """模式 1：哈希直接比对清理"""
-    mode = "执行删除" if execute else "试运行(dry-run)"
-    print(f"=== 源文件清理 - 哈希比对模式 [{mode}] ===")
-    print(f"目标目录: {target_dir}")
-    print(f"源目录: {len(source_dirs)} 个")
-    for d in source_dirs:
-        print(f"  {d}")
-    print()
+def _remove_or_quarantine(
+    src_fp: str,
+    quarantine_dir: Optional[str] = None,
+) -> Tuple[str, str]:
+    """执行删除或非覆盖移入隔离目录，返回 (动作标签, 目标或空串)。"""
+    if quarantine_dir:
+        final_q, _ = safe_move_no_overwrite(src_fp, quarantine_dir, os.path.basename(src_fp))
+        return "已隔离", final_q
+    os.remove(to_long_path(src_fp))
+    return "已删除", ""
 
-    for d in source_dirs:
-        if _is_protected(d):
-            print(f"[ERROR] 源目录 {d} 在受保护的 {PROTECTED_DRIVE} 盘上，跳过")
-            source_dirs = [s for s in source_dirs if not _is_protected(s)]
-    if not source_dirs:
-        print("没有可处理的源目录，退出")
-        return
 
-    hash_index = _build_target_hash_index(target_dir, workers)
-    if not hash_index:
-        print("目标目录无文件，退出")
-        return
-
-    print(f"\n扫描源目录...")
-    source_files_by_dir = {}
-    total_source = 0
-    for src_dir in source_dirs:
-        if not os.path.isdir(src_dir):
-            print(f"[WARN] 源目录不存在: {src_dir}")
-            continue
-        files = _scan_media_files(src_dir)
-        source_files_by_dir[src_dir] = files
-        total_source += len(files)
-        print(f"  {src_dir}: {len(files)} 个文件")
-
-    print(f"  源文件总计: {total_source}")
-    print()
-
+def cleanup_by_hash(
+    target_dir: str,
+    source_dirs: List[str],
+    execute: bool = False,
+    workers: int = 8,
+    quarantine_dir: Optional[str] = None,
+    protected_dirs: Optional[List[str]] = None,
+) -> dict:
+    """模式 1：两级哈希比对清理（快哈希初筛 + 全文件哈希二次校验 + 四重门禁）。"""
     stats = {
-        "total": total_source,
+        "total": 0,
+        "cache_hits": 0,
         "matched": 0,
-        "deleted": 0,
+        "full_verified": 0,
+        "collision_rejected": 0,
+        "samefile_skipped": 0,
+        "protected_skipped": 0,
         "unique": 0,
-        "error": 0,
+        "deleted": 0,
         "freed_bytes": 0,
+        "error": 0,
     }
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_files_written = []
+    if not os.path.isdir(target_dir):
+        print(f"[ERROR] 目标目录不存在: {target_dir}")
+        return stats
 
-    # 加载各源盘的哈希缓存
-    src_caches = {}
-    src_cache_paths = {}
-    src_new_entries = {}
-    for src_dir in source_dirs:
-        drv = os.path.splitdrive(src_dir)[0].upper()
+    mode = ("执行隔离" if quarantine_dir else "执行删除") if execute else "试运行(dry-run)"
+    print(f"=== 源文件清理 - 哈希比对模式 [{mode}] ===")
+    print(f"目标目录: {target_dir}")
+
+    # 门禁 1：拒绝源目录与目标目录重叠或包含，也拒绝与隔离目录重叠
+    valid_sources: List[str] = []
+    for d in source_dirs:
+        if not os.path.isdir(d):
+            print(f"  [WARN] 源目录不存在，跳过: {d}")
+            continue
+        if paths_overlap(d, target_dir):
+            print(f"  [BLOCK] 源目录与目标目录重叠，已拒绝清理: {d}")
+            continue
+        if quarantine_dir and paths_overlap(d, quarantine_dir):
+            print(f"  [BLOCK] 源目录与隔离目录重叠，已拒绝清理: {d}")
+            continue
+        if _is_protected(d, protected_dirs):
+            print(f"  [BLOCK] 源目录位于保护目录内，已跳过: {d}")
+            continue
+        valid_sources.append(d)
+
+    if not valid_sources:
+        print("[ERROR] 没有合法且不重叠的源目录可清理，退出。")
+        return stats
+
+    hash_index = _build_target_hash_index(target_dir, workers=workers, save_cache=execute)
+    if not hash_index:
+        print("目标目录无媒体文件，退出。")
+        return stats
+
+    all_src_files: List[str] = []
+    for d in valid_sources:
+        files = _scan_media_files(d)
+        all_src_files.extend(files)
+    stats["total"] = len(all_src_files)
+
+    if not all_src_files:
+        print("源目录无媒体文件，退出。")
+        return stats
+
+    # 按盘符加载源盘缓存
+    src_caches: Dict[str, dict] = {}
+    src_cache_paths: Dict[str, str] = {}
+    src_updates: Dict[str, Dict[str, dict]] = defaultdict(dict)
+    for fp in all_src_files:
+        drv = os.path.splitdrive(os.path.abspath(fp))[0].upper()
         if drv and drv not in src_caches:
-            cp = _get_cache_for_drive(drv)
-            if cp:
-                src_cache_paths[drv] = cp
-                entries = _load_hash_cache(cp)
-                src_caches[drv] = entries
-                src_new_entries[drv] = dict(entries)
-                if entries:
-                    print(f"  {drv} 盘哈希缓存: {len(entries)} 条")
+            cp = _get_cache_for_drive(drv, is_target=False)
+            src_cache_paths[drv] = cp
+            src_caches[drv] = load_hash_cache(cp) if cp else {}
 
-    if _HAS_TQDM:
-        pbar = tqdm(total=total_source, desc="比对源文件", unit="个")
-    else:
-        pbar = None
+    dir_groups: Dict[str, List[Tuple[str, int, str]]] = defaultdict(list)
 
-    total_cache_hits = 0
+    def _check_one(fp: str):
+        if _is_protected(fp, protected_dirs):
+            return ("protected", fp, 0, None, None, 0.0, 0.0, False)
+        drv = os.path.splitdrive(os.path.abspath(fp))[0].upper()
+        cache = src_caches.get(drv, {})
+        h, sz, mtime, ctime, hit = _hash_with_cache(fp, cache)
+        if not h:
+            return ("error", fp, sz, None, None, mtime, ctime, hit)
+        candidates = hash_index.get(h)
+        if not candidates:
+            return ("unique", fp, sz, h, None, mtime, ctime, hit)
 
-    for src_dir, files in source_files_by_dir.items():
-        drv = os.path.splitdrive(src_dir)[0].upper()
-        cache_entries = src_caches.get(drv, {})
-        dir_groups = defaultdict(list)
+        # 门禁 2 & 4：快哈希命中后，实时校验非同物理文件 + 全文件哈希完全一致
+        saw_samefile = False
+        for target_fp in candidates:
+            if not os.path.isfile(to_long_path(target_fp)):
+                continue
+            if is_same_physical_file(fp, target_fp):
+                saw_samefile = True
+                continue
+            if files_identical_full(fp, target_fp):
+                return ("verified", fp, sz, h, target_fp, mtime, ctime, hit)
 
-        for fp in files:
-            try:
-                h, mtime, ctime, hit = _hash_with_cache(fp, cache_entries)
-                if not h:
-                    stats["error"] += 1
-                    if pbar:
-                        pbar.update(1)
-                    continue
+        if saw_samefile:
+            return ("samefile", fp, sz, h, None, mtime, ctime, hit)
+        return ("collision", fp, sz, h, None, mtime, ctime, hit)
 
-                if hit:
-                    total_cache_hits += 1
-                elif drv in src_new_entries:
-                    sz = os.path.getsize(fp)
-                    entry = {"hash": h, "mtime": mtime, "size": sz}
-                    if ctime:
-                        entry["ctime"] = ctime
-                    src_new_entries[drv][fp] = entry
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_check_one, fp) for fp in all_src_files]
+        iterator = as_completed(futures)
+        if _HAS_TQDM:
+            iterator = tqdm(iterator, total=len(all_src_files), desc="比对源文件", unit="个")
+        for fut in iterator:
+            status, fp, sz, h, target_fp, mtime, ctime, hit = fut.result()
+            if hit:
+                stats["cache_hits"] += 1
+            elif h:
+                drv = os.path.splitdrive(os.path.abspath(fp))[0].upper()
+                if drv:
+                    src_updates[drv][fp] = make_hash_entry(h, sz, mtime, ctime)
 
-                target_fp = hash_index.get(h)
-                if target_fp:
-                    stats["matched"] += 1
-                    sz = os.path.getsize(fp)
-                    dir_groups[os.path.dirname(fp)].append((fp, sz, target_fp))
-                else:
-                    stats["unique"] += 1
-            except Exception:
+            if status == "protected":
+                stats["protected_skipped"] += 1
+            elif status == "verified":
+                stats["matched"] += 1
+                stats["full_verified"] += 1
+                dir_groups[os.path.dirname(fp)].append((fp, sz, target_fp))
+            elif status == "samefile":
+                stats["samefile_skipped"] += 1
+            elif status == "collision":
+                stats["matched"] += 1
+                stats["collision_rejected"] += 1
+            elif status == "unique":
+                stats["unique"] += 1
+            else:
                 stats["error"] += 1
-            if pbar:
-                pbar.update(1)
 
-        for sub_dir, matches in sorted(dir_groups.items()):
-            log_lines = [
-                f"# 源文件清理日志 (哈希比对) - {mode}",
-                f"# 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                f"# 源目录: {sub_dir}",
-                f"# 匹配数: {len(matches)}",
-                "#",
-                "# 格式: 状态 | 源文件 | 大小 | 目标文件(哈希匹配)",
-                "#" + "-" * 80,
-            ]
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_files_written: List[str] = []
 
-            dir_deleted = 0
-            dir_freed = 0
-
-            for src_fp, src_size, target_fp in sorted(matches, key=lambda x: x[0]):
-                if execute:
-                    try:
-                        os.remove(src_fp)
-                        stats["deleted"] += 1
-                        stats["freed_bytes"] += src_size
-                        dir_deleted += 1
-                        dir_freed += src_size
-                        log_lines.append(f"已删除 | {src_fp} | {_human_size(src_size)} | {target_fp}")
-                    except Exception as e:
-                        stats["error"] += 1
-                        log_lines.append(f"删除失败({e}) | {src_fp} | {_human_size(src_size)} | {target_fp}")
-                else:
+    for sub_dir, matches in sorted(dir_groups.items()):
+        log_lines = [
+            f"# 源文件清理日志 (两级全文件校验) - {mode}",
+            f"# 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"# 源目录: {sub_dir}",
+            f"# 全文件验证通过数: {len(matches)}",
+            "#",
+            "# 格式: 状态 | 源文件 | 大小 | 目标文件",
+            "#" + "-" * 80,
+        ]
+        dir_deleted = 0
+        dir_freed = 0
+        for src_fp, src_size, target_fp in sorted(matches, key=lambda x: x[0]):
+            if execute:
+                try:
+                    # 最终执行前再次确认非同物理文件且目标存在
+                    if is_same_physical_file(src_fp, target_fp) or not os.path.isfile(to_long_path(target_fp)):
+                        stats["samefile_skipped"] += 1
+                        continue
+                    action, q_dest = _remove_or_quarantine(src_fp, quarantine_dir)
                     stats["deleted"] += 1
                     stats["freed_bytes"] += src_size
                     dir_deleted += 1
                     dir_freed += src_size
-                    log_lines.append(f"可删除(dry-run) | {src_fp} | {_human_size(src_size)} | {target_fp}")
+                    extra = f" -> {q_dest}" if q_dest else ""
+                    log_lines.append(f"{action}{extra} | {src_fp} | {_human_size(src_size)} | {target_fp}")
+                except Exception as e:
+                    stats["error"] += 1
+                    log_lines.append(f"失败({e}) | {src_fp} | {_human_size(src_size)} | {target_fp}")
+            else:
+                stats["deleted"] += 1
+                stats["freed_bytes"] += src_size
+                dir_deleted += 1
+                dir_freed += src_size
+                log_lines.append(f"可清理(dry-run) | {src_fp} | {_human_size(src_size)} | {target_fp}")
 
+        if execute and matches:
             log_lines.append("#" + "-" * 80)
-            status_word = "已删除" if execute else "可删除"
-            log_lines.append(f"# 小计: {status_word} {dir_deleted} 个文件, 释放 {_human_size(dir_freed)}")
-
+            log_lines.append(f"# 小计: 已处理 {dir_deleted} 个文件, 释放 {_human_size(dir_freed)}")
+            log_path = os.path.join(sub_dir, f"_cleanup_log_{timestamp}.txt")
             try:
-                if os.path.isdir(sub_dir):
-                    log_path = os.path.join(sub_dir, f"_cleanup_log_{timestamp}.txt")
-                else:
-                    log_path = os.path.join(src_dir, f"_cleanup_log_{timestamp}.txt")
                 with open(log_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(log_lines) + "\n")
-                if log_path not in log_files_written:
-                    log_files_written.append(log_path)
-            except OSError:
-                pass
+                log_files_written.append(log_path)
+            except OSError as e:
+                print(f"  [WARN] 无法写入日志到 {sub_dir}: {e}")
 
-    if pbar:
-        pbar.close()
+    if execute:
+        for drv, updates in src_updates.items():
+            cp = src_cache_paths.get(drv)
+            if cp and updates:
+                save_hash_cache_merged(cp, updates)
 
-    # 保存源盘哈希缓存
-    for drv, cp in src_cache_paths.items():
-        new_ent = src_new_entries.get(drv, {})
-        old_ent = src_caches.get(drv, {})
-        if len(new_ent) > len(old_ent):
-            _save_hash_cache(cp, new_ent)
-            added = len(new_ent) - len(old_ent)
-            print(f"  {drv} 盘缓存已更新: +{added} 条, 总计 {len(new_ent)} 条")
-
-    stats["cache_hits"] = total_cache_hits
-
-    _print_hash_summary(stats, execute, log_files_written)
+    print()
+    print("=" * 60)
+    print(f"{'执行' if execute else '试运行'}结果汇总 (两级哈希比对模式):")
+    print(f"  源文件总数:       {stats['total']}")
+    print(f"  缓存命中:         {stats['cache_hits']}")
+    print(f"  全文件验证通过:   {stats['full_verified']}")
+    print(f"  快哈希碰撞拦截:   {stats['collision_rejected']}")
+    print(f"  同物理文件跳过:   {stats['samefile_skipped']}")
+    print(f"  保护目录跳过:     {stats['protected_skipped']}")
+    print(f"  无匹配(独有):     {stats['unique']}")
+    print(f"  处理文件数:       {stats['deleted']}")
+    print(f"  释放空间:         {_human_size(stats['freed_bytes'])}")
+    print(f"  错误:             {stats['error']}")
+    print("=" * 60)
     return stats
 
 
-def _print_hash_summary(stats, execute, log_files_written):
-    print()
-    print("=" * 60)
-    print(f"{'执行' if execute else '试运行'}结果汇总 (哈希比对模式):")
-    print(f"  源文件总数:     {stats['total']}")
-    print(f"  缓存命中:       {stats.get('cache_hits', 0)}")
-    print(f"  哈希匹配(重复): {stats['matched']}")
-    print(f"  无匹配(独有):   {stats['unique']}")
-    status_word = "已删除" if execute else "可删除"
-    print(f"  {status_word}文件数:   {stats['deleted']}")
-    print(f"  可释放空间:     {_human_size(stats['freed_bytes'])}")
-    print(f"  错误:           {stats['error']}")
-    print()
-    if log_files_written:
-        print(f"日志文件 ({len(log_files_written)} 个):")
-        for lp in log_files_written[:20]:
-            print(f"  {lp}")
-        if len(log_files_written) > 20:
-            print(f"  ... 共 {len(log_files_written)} 个")
-    print("=" * 60)
-
-    if not execute and stats["deleted"] > 0:
-        print()
-        print("提示: 以上为试运行结果。确认无误后，加 --execute 参数真正执行删除。")
-
-
-# ═══════════════════════════════════════════════════════════════
-# 模式 2：溯源记录（旧模式，保留兼容）
-# ═══════════════════════════════════════════════════════════════
-
-def _parse_filelist(filelist_path: str):
-    """解析 filelist.txt，返回 [(dest_filename, source_path)] 列表"""
+def _parse_filelist(filelist_path: str, protected_dirs: Optional[List[str]] = None):
+    """解析 filelist.txt，返回 [(dest_path, source_path)] 列表。"""
     pairs = []
     dest_dir = os.path.dirname(filelist_path)
     try:
@@ -450,8 +398,8 @@ def _parse_filelist(filelist_path: str):
                 if len(parts) < 8:
                     continue
                 dest_filename = parts[0]
-                source_path = parts[-1]
-                if not source_path or _is_protected(source_path):
+                source_path = " | ".join(parts[7:]).strip()
+                if not source_path or _is_protected(source_path, protected_dirs):
                     continue
                 dest_path = os.path.join(dest_dir, dest_filename)
                 pairs.append((dest_path, source_path))
@@ -460,8 +408,7 @@ def _parse_filelist(filelist_path: str):
     return pairs
 
 
-def _collect_pairs(target_dirs: list):
-    """从目标目录收集所有 (dest_path, source_path) 对"""
+def _collect_pairs(target_dirs: List[str], protected_dirs: Optional[List[str]] = None):
     all_pairs = []
     for target_dir in target_dirs:
         if not os.path.isdir(target_dir):
@@ -469,202 +416,126 @@ def _collect_pairs(target_dirs: list):
             continue
         for dirpath, _, filenames in os.walk(target_dir):
             if "filelist.txt" in filenames:
-                pairs = _parse_filelist(os.path.join(dirpath, "filelist.txt"))
-                all_pairs.extend(pairs)
+                all_pairs.extend(_parse_filelist(os.path.join(dirpath, "filelist.txt"), protected_dirs))
     return all_pairs
 
 
-def cleanup_by_filelist(target_dirs: list, execute: bool = False, workers: int = 8):
-    """模式 2：基于 filelist.txt 溯源记录清理（H 盘源文件受保护）"""
-    mode = "执行删除" if execute else "试运行(dry-run)"
+def cleanup_by_filelist(
+    target_dirs: List[str],
+    execute: bool = False,
+    workers: int = 8,
+    quarantine_dir: Optional[str] = None,
+    protected_dirs: Optional[List[str]] = None,
+) -> dict:
+    """模式 2：基于 filelist.txt 溯源记录清理（含同文件防自删与全文件哈希二次校验）。"""
+    mode = ("执行隔离" if quarantine_dir else "执行删除") if execute else "试运行(dry-run)"
     print(f"=== 源文件清理 - 溯源记录模式 [{mode}] ===")
-    print(f"目标目录: {len(target_dirs)} 个")
-    for d in target_dirs:
-        print(f"  {d}")
-    print()
-
-    pairs = _collect_pairs(target_dirs)
-    if not pairs:
-        print("未找到任何溯源记录（注: H 盘源路径已自动跳过），退出")
-        return
-
-    print(f"共找到 {len(pairs)} 条溯源记录")
-
-    source_dir_groups = defaultdict(list)
-    for dest_path, source_path in pairs:
-        src_dir = os.path.dirname(source_path)
-        source_dir_groups[src_dir].append((dest_path, source_path))
-
+    pairs = _collect_pairs(target_dirs, protected_dirs)
     stats = {
         "total": len(pairs),
         "verified": 0,
         "deleted": 0,
         "src_missing": 0,
         "dest_missing": 0,
+        "samefile_skipped": 0,
         "hash_mismatch": 0,
         "error": 0,
         "freed_bytes": 0,
     }
+    if not pairs:
+        print("未找到任何可清理的溯源记录，退出。")
+        return stats
+
+    source_dir_groups = defaultdict(list)
+    for dest_path, source_path in pairs:
+        source_dir_groups[os.path.dirname(source_path)].append((dest_path, source_path))
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_files_written = []
-
     for src_dir, dir_pairs in sorted(source_dir_groups.items()):
         log_lines = [
-            f"# 源文件清理日志 (溯源记录) - {mode}",
+            f"# 源文件清理日志 (溯源记录/全文件校验) - {mode}",
             f"# 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"# 源目录: {src_dir}",
-            f"# 记录数: {len(dir_pairs)}",
-            "#",
-            "# 格式: 状态 | 源文件 | 大小 | 目标文件",
             "#" + "-" * 80,
         ]
-
-        dir_deleted = 0
-        dir_freed = 0
-
         for dest_path, source_path in sorted(dir_pairs, key=lambda x: x[1]):
-            if not os.path.isfile(source_path):
+            if not os.path.isfile(to_long_path(source_path)):
                 stats["src_missing"] += 1
-                log_lines.append(f"源文件不存在 | {source_path} | - | {dest_path}")
                 continue
-
-            if not os.path.isfile(dest_path):
+            if not os.path.isfile(to_long_path(dest_path)):
                 stats["dest_missing"] += 1
-                log_lines.append(f"目标文件不存在 | {source_path} | - | {dest_path}")
                 continue
-
+            # 防止 _backfill_filelists 自引用或硬链接自删
+            if is_same_physical_file(source_path, dest_path):
+                stats["samefile_skipped"] += 1
+                continue
+            if any(is_subpath(source_path, td) for td in target_dirs):
+                stats["samefile_skipped"] += 1
+                continue
             try:
-                src_size = os.path.getsize(source_path)
-                dst_size = os.path.getsize(dest_path)
-
-                if src_size != dst_size:
+                src_size = os.path.getsize(to_long_path(source_path))
+                if not files_identical_full(source_path, dest_path):
                     stats["hash_mismatch"] += 1
-                    log_lines.append(
-                        f"大小不匹配({_human_size(src_size)} vs {_human_size(dst_size)}) | "
-                        f"{source_path} | {_human_size(src_size)} | {dest_path}"
-                    )
                     continue
-
-                src_hash = _file_fast_hash(source_path, src_size)
-                dst_hash = _file_fast_hash(dest_path, dst_size)
-
-                if src_hash != dst_hash:
-                    stats["hash_mismatch"] += 1
-                    log_lines.append(f"哈希不匹配 | {source_path} | {_human_size(src_size)} | {dest_path}")
-                    continue
-
                 stats["verified"] += 1
-
                 if execute:
-                    os.remove(source_path)
+                    action, q_dest = _remove_or_quarantine(source_path, quarantine_dir)
                     stats["deleted"] += 1
                     stats["freed_bytes"] += src_size
-                    dir_deleted += 1
-                    dir_freed += src_size
-                    log_lines.append(f"已删除 | {source_path} | {_human_size(src_size)} | {dest_path}")
+                    extra = f" -> {q_dest}" if q_dest else ""
+                    log_lines.append(f"{action}{extra} | {source_path} | {_human_size(src_size)} | {dest_path}")
                 else:
                     stats["deleted"] += 1
                     stats["freed_bytes"] += src_size
-                    dir_deleted += 1
-                    dir_freed += src_size
-                    log_lines.append(f"可删除(dry-run) | {source_path} | {_human_size(src_size)} | {dest_path}")
-
+                    log_lines.append(f"可清理(dry-run) | {source_path} | {_human_size(src_size)} | {dest_path}")
             except Exception as e:
                 stats["error"] += 1
                 log_lines.append(f"错误({e}) | {source_path} | - | {dest_path}")
 
-        log_lines.append("#" + "-" * 80)
-        status_word = "已删除" if execute else "可删除"
-        log_lines.append(f"# 小计: {status_word} {dir_deleted} 个文件, 释放 {_human_size(dir_freed)}")
-
-        if dir_pairs:
+        if execute and dir_pairs and os.path.isdir(src_dir):
+            log_path = os.path.join(src_dir, f"_cleanup_log_{timestamp}.txt")
             try:
-                if os.path.isdir(src_dir):
-                    log_path = os.path.join(src_dir, f"_cleanup_log_{timestamp}.txt")
-                else:
-                    log_path = os.path.join(os.path.dirname(src_dir), f"_cleanup_log_{timestamp}.txt")
                 with open(log_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(log_lines) + "\n")
-                log_files_written.append(log_path)
-            except OSError as e:
-                print(f"  [WARN] 无法写入日志到 {src_dir}: {e}")
-
-    print()
-    print("=" * 60)
-    print(f"{'执行' if execute else '试运行'}结果汇总 (溯源记录模式):")
-    print(f"  溯源记录总数:   {stats['total']}")
-    print(f"  哈希验证通过:   {stats['verified']}")
-    status_word = "已删除" if execute else "可删除"
-    print(f"  {status_word}文件数:   {stats['deleted']}")
-    print(f"  可释放空间:     {_human_size(stats['freed_bytes'])}")
-    print(f"  源文件不存在:   {stats['src_missing']}")
-    print(f"  目标文件不存在: {stats['dest_missing']}")
-    print(f"  哈希/大小不匹配: {stats['hash_mismatch']}")
-    print(f"  错误:           {stats['error']}")
-    print()
-    if log_files_written:
-        print(f"日志文件 ({len(log_files_written)} 个):")
-        for lp in log_files_written:
-            print(f"  {lp}")
-    print("=" * 60)
-
-    if not execute and stats["deleted"] > 0:
-        print()
-        print("提示: 以上为试运行结果。确认无误后，加 --execute 参数真正执行删除。")
+            except OSError:
+                pass
 
     return stats
 
 
-# ═══════════════════════════════════════════════════════════════
-
 def main():
     p = argparse.ArgumentParser(
-        description="清理源盘中已整理到目标目录的重复文件",
+        description="清理源盘中已整理到目标目录的重复文件（默认预览，全文件二次校验）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-模式 1 - 哈希比对（推荐，不依赖 filelist.txt）：
-  python cleanup_source.py --target-dir "H:\\All_相册_20260307" --source-dirs "E:\\相册_E" "G:\\相册_G"
-  python cleanup_source.py --execute --target-dir "H:\\All_相册_20260307" --source-dirs "E:\\相册_E"
-
-模式 2 - 溯源记录（旧模式，依赖 filelist.txt，H 盘源文件不可删除）：
-  python cleanup_source.py "H:\\All_相册_20260307\\All_1_目标设备_手机照片\\Apple iPhone 8"
-  python cleanup_source.py --execute "H:\\...\\Apple iPhone 8"
-
-注意: H 盘上的文件永远不会被删除。
-        """,
     )
+    p.add_argument("target_dirs", nargs="*", default=[], help="[模式 2] 目标目录路径")
+    p.add_argument("--target-dir", default=None, help="[模式 1] 目标目录")
+    p.add_argument("--source-dirs", nargs="+", default=None, help="[模式 1] 源目录列表")
+    p.add_argument("--execute", action="store_true", help="真正执行删除或隔离（默认为只读预览）")
     p.add_argument(
-        "target_dirs", nargs="*", default=[],
-        help="[模式 2] 目标目录路径（已整理好的文件夹，包含 filelist.txt）",
+        "--quarantine-dir", default=None,
+        help="可选：配合 --execute 使用，将验证通过的重复源文件移入隔离目录而非直接删除",
     )
-    p.add_argument(
-        "--target-dir", default=None,
-        help="[模式 1] 目标目录（已整理好的 H 盘文件夹）",
-    )
-    p.add_argument(
-        "--source-dirs", nargs="+", default=None,
-        help="[模式 1] 源目录列表（要清理的非 H 盘目录）",
-    )
-    p.add_argument(
-        "--execute", action="store_true",
-        help="真正执行删除（默认为 dry-run 模式）",
-    )
-    p.add_argument(
-        "--workers", type=int, default=8,
-        help="并行线程数（默认 8）",
-    )
+    p.add_argument("--workers", type=int, default=8, help="并行线程数（默认 8）")
 
     args = p.parse_args()
-
     if args.target_dir and args.source_dirs:
-        cleanup_by_hash(args.target_dir, args.source_dirs,
-                        execute=args.execute, workers=args.workers)
+        cleanup_by_hash(
+            args.target_dir,
+            args.source_dirs,
+            execute=args.execute,
+            workers=args.workers,
+            quarantine_dir=args.quarantine_dir,
+        )
     elif args.target_dirs:
-        cleanup_by_filelist(args.target_dirs, execute=args.execute, workers=args.workers)
+        cleanup_by_filelist(
+            args.target_dirs,
+            execute=args.execute,
+            workers=args.workers,
+            quarantine_dir=args.quarantine_dir,
+        )
     else:
         p.print_help()
-        print("\n[ERROR] 请指定目标目录。使用 --target-dir + --source-dirs（哈希比对）或直接传入目标目录（溯源记录）。")
         sys.exit(1)
 
 

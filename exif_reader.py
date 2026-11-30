@@ -102,8 +102,8 @@ _EXIF_DATE_FORMATS = [
     "%Y-%m-%d",
 ]
 _LOOSE_DATE_RE = _re.compile(
-    r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})"
-    r"(?:\D+(\d{1,2})\D+(\d{1,2})(?:\D+(\d{1,2}))?)?"
+    r"(?<!\d)(\d{4})[-:/](\d{1,2})[-:/](\d{1,2})"
+    r"(?:[\sT_]+(\d{1,2})[:\-](\d{1,2})(?:[:\-](\d{1,2}))?)?(?!\d)"
 )
 
 
@@ -132,38 +132,28 @@ def _parse_exif_datetime(value: str) -> Optional[datetime]:
 
 _FNAME_DATE_PATTERNS = [
     # ── 带前缀 + 完整日期时间 ──
-    # IMG_20120906_101406, VID_20190501_120000, Screenshot_20210101_120000
-    _re.compile(r"(?:IMG|VID|C360|Screenshot|PANO|MVIMG)_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})"),
+    _re.compile(r"(?:IMG|VID|C360|Screenshot|PANO|MVIMG)_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?!\d)", _re.IGNORECASE),
     # ── 无前缀 + 完整日期时间 ──
-    # YYYYMMDD_HHMMSS
-    _re.compile(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})"),
-    # YYYY_MM_DD_HH_MM_SS 或 YYYY_MM_DD_HH_MM
-    _re.compile(r"^(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})(?:_(\d{2}))?"),
-    # YYYY-MM-DD + 时间（分隔符灵活：. : - 或无）
-    _re.compile(r"(\d{4})-(\d{2})-(\d{2})[\s_T](\d{2})[:\-.]?(\d{2})[:\-.]?(\d{2})"),
+    _re.compile(r"^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?!\d)", _re.IGNORECASE),
+    _re.compile(r"^(\d{4})_(\d{2})_(\d{2})_(\d{2})_(\d{2})(?:_(\d{2}))?(?!\d)", _re.IGNORECASE),
+    _re.compile(r"(\d{4})-(\d{2})-(\d{2})[\s_T](\d{2})[:\-.]?(\d{2})[:\-.]?(\d{2})(?!\d)", _re.IGNORECASE),
     # ── 带前缀 + 仅日期 ──
-    # IMG_20120906, DSC_20190501, DSCN1234 等常见相机前缀
-    _re.compile(r"(?:IMG|VID|C360|Screenshot|PANO|DSC|DSCN|DSCF|SAM)_(\d{4})(\d{2})(\d{2})(?!\d)"),
+    _re.compile(r"(?:IMG|VID|C360|Screenshot|PANO|DSC|DSCN|DSCF|SAM)_(\d{4})(\d{2})(\d{2})(?!\d)", _re.IGNORECASE),
     # ── 仅日期（灵活分隔符） ──
-    # YYYY-MM-DD 或 YYYY_MM_DD
     _re.compile(r"(?<!\d)(\d{4})[-_](\d{2})[-_](\d{2})(?!\d)"),
     # ── 仅日期（8 位连写） ──
-    # YYYYMMDD（独立 8 位数字，不属于更长数字的一部分）
     _re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)"),
 ]
-# 带已知前缀的时间戳
-_FNAME_TS_PATTERN = _re.compile(r"(?:mmexport|wx_camera|wx)_?(\d{10,13})")
-# 任意位置的独立 10/13 位时间戳
+# 带已知前缀的时间戳（加 (?!\d) 尾边界）
+_FNAME_TS_PATTERN = _re.compile(r"(?:mmexport|wx_camera|wx)_?(\d{10}|\d{13})(?!\d)", _re.IGNORECASE)
+# 独立 10/13 位时间戳（仅限 2010 年之后，减少 QQ 号/订单号误判）
 _FNAME_PURE_TS = _re.compile(r"(?<!\d)(\d{10}|\d{13})(?!\d)")
 
 
-_NOW_TS = datetime.now().timestamp() + 86400  # 当前时间 + 1 天容差
-_MAX_YEAR = datetime.now().year  # 最多允许当年
-
-
-def _ts_to_datetime(ts: int) -> Optional[datetime]:
-    """将 Unix 秒级时间戳转换为 datetime，拒绝未来时间"""
-    if 738892800 <= ts <= _NOW_TS:  # 1993-06-01 ~ 运行时刻+1天
+def _ts_to_datetime(ts: int, min_ts: int = 738892800) -> Optional[datetime]:
+    """将 Unix 秒级时间戳转换为 datetime，动态校验当前时间上限。"""
+    now_ts = datetime.now().timestamp() + 86400
+    if min_ts <= ts <= now_ts:
         try:
             return datetime.fromtimestamp(ts)
         except (OSError, ValueError):
@@ -172,40 +162,35 @@ def _ts_to_datetime(ts: int) -> Optional[datetime]:
 
 
 def _parse_date_from_filename(filename: str) -> Optional[datetime]:
-    """从文件名中提取日期信息。支持 IMG_YYYYMMDD、mmexport 时间戳等常见格式。"""
+    """从文件名中提取日期信息（支持大小写无关与多匹配遍历，避免首个非法数字即放弃）。"""
     stem = os.path.splitext(filename)[0]
+    max_year = datetime.now().year
 
     for pat in _FNAME_DATE_PATTERNS:
-        m = pat.search(stem)
-        if m:
+        for m in pat.finditer(stem):
             try:
                 groups = m.groups()
                 y, mo, d = int(groups[0]), int(groups[1]), int(groups[2])
                 h = int(groups[3]) if len(groups) > 3 and groups[3] else 0
                 mi = int(groups[4]) if len(groups) > 4 and groups[4] else 0
                 s = int(groups[5]) if len(groups) > 5 and groups[5] else 0
-                if 1993 <= y <= _MAX_YEAR and 1 <= mo <= 12 and 1 <= d <= 31:
+                if 1993 <= y <= max_year and 1 <= mo <= 12 and 1 <= d <= 31:
                     return datetime(y, mo, d, h, mi, s)
             except (ValueError, OverflowError):
                 continue
 
-    m = _FNAME_TS_PATTERN.search(stem)
-    if m:
+    for m in _FNAME_TS_PATTERN.finditer(stem):
         ts_str = m.group(1)
-        ts = int(ts_str)
-        if len(ts_str) == 13:
-            ts = ts // 1000
-        dt = _ts_to_datetime(ts)
+        ts = int(ts_str) // (1000 if len(ts_str) == 13 else 1)
+        dt = _ts_to_datetime(ts, min_ts=738892800)
         if dt:
             return dt
 
-    m = _FNAME_PURE_TS.search(stem)
-    if m:
+    # 纯数字时间戳要求 >= 2010-01-01 (1262304000) 且不把普通纯数字序列误判为早期年份
+    for m in _FNAME_PURE_TS.finditer(stem):
         ts_str = m.group(1)
-        ts = int(ts_str)
-        if len(ts_str) == 13:
-            ts = ts // 1000
-        dt = _ts_to_datetime(ts)
+        ts = int(ts_str) // (1000 if len(ts_str) == 13 else 1)
+        dt = _ts_to_datetime(ts, min_ts=1262304000)
         if dt:
             return dt
 
@@ -246,36 +231,65 @@ def _parse_iso_datetime(value: str) -> Optional[datetime]:
 def _read_exif_standard(filepath: str) -> dict:
     try:
         with open(filepath, "rb") as f:
-            tags = exifread.process_file(f, details=False, stop_tag="EXIF DateTimeDigitized")
-        return {str(k): str(v) for k, v in tags.items()}
+            # 红线 4：移除截断宽高/镜头/GPS 的 stop_tag，同时强制锁定 details=False 保证性能不退化
+            tags = exifread.process_file(f, details=False)
+        gps_str = _extract_gps(tags)
+        result = {str(k): str(v) for k, v in tags.items()}
+        if gps_str:
+            result["_gps_decimal"] = gps_str
+        return result
     except Exception:
         return {}
 
 
 def _read_exif_pillow(filepath: str) -> dict:
-    if not _HEIF_SUPPORT:
+    if not _HEIF_SUPPORT and os.path.splitext(filepath)[1].lower() in (".heic", ".heif"):
         return {}
     try:
-        img = Image.open(filepath)
-        exif_data = img.getexif()
-        if not exif_data:
-            return {}
+        with Image.open(filepath) as img:
+            exif_data = img.getexif()
+            if not exif_data:
+                return {}
 
-        from PIL.ExifTags import TAGS
-        result = {}
-        for tag_id, value in exif_data.items():
-            tag_name = TAGS.get(tag_id, str(tag_id))
-            result[tag_name] = str(value)
-
-        ifd = exif_data.get_ifd(0x8769)
-        if ifd:
-            for tag_id, value in ifd.items():
+            from PIL.ExifTags import TAGS, GPSTAGS
+            result = {}
+            for tag_id, value in exif_data.items():
                 tag_name = TAGS.get(tag_id, str(tag_id))
-                result[f"EXIF {tag_name}"] = str(value)
+                result[tag_name] = str(value)
 
-        return result
+            ifd = exif_data.get_ifd(0x8769)
+            if ifd:
+                for tag_id, value in ifd.items():
+                    tag_name = TAGS.get(tag_id, str(tag_id))
+                    result[f"EXIF {tag_name}"] = str(value)
+
+            gps_ifd = exif_data.get_ifd(0x8825)
+            if gps_ifd:
+                gps_named = {GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
+                gps_str = _extract_gps_from_pillow(gps_named)
+                if gps_str:
+                    result["_gps_decimal"] = gps_str
+
+            return result
     except Exception:
         return {}
+
+
+def _extract_gps_from_pillow(gps_named: dict) -> str:
+    try:
+        lat_vals = gps_named.get("GPSLatitude")
+        lon_vals = gps_named.get("GPSLongitude")
+        if not lat_vals or not lon_vals:
+            return ""
+        lat = float(lat_vals[0]) + float(lat_vals[1]) / 60.0 + float(lat_vals[2]) / 3600.0
+        lon = float(lon_vals[0]) + float(lon_vals[1]) / 60.0 + float(lon_vals[2]) / 3600.0
+        if str(gps_named.get("GPSLatitudeRef", "")).upper() == "S":
+            lat = -lat
+        if str(gps_named.get("GPSLongitudeRef", "")).upper() == "W":
+            lon = -lon
+        return f"{lat:.6f}, {lon:.6f}"
+    except Exception:
+        return ""
 
 
 # ── 视频元数据读取 ──
@@ -544,6 +558,8 @@ def read_photo_info(filepath: str) -> PhotoInfo:
 
     # ── 图片 EXIF 流程 ──
     if ext in _SKIP_EXIF_EXTENSIONS:
+        info.extra["_exif_checked"] = True
+        _infer_device_from_filename(info)
         return info
 
     tags = _read_exif_standard(filepath)
@@ -552,6 +568,8 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         tags = _read_exif_pillow(filepath)
 
     if not tags:
+        info.extra["_exif_checked"] = True
+        _infer_device_from_filename(info)
         return info
 
     info.make = (
@@ -583,6 +601,7 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         pass
 
     info.extra = {
+        "_exif_checked": True,
         "_exif_original": _dto_val.isoformat() if _dto_val else None,
         "_exif_digitized": _dtd_val.isoformat() if _dtd_val else None,
         "_exif_datetime": _idt_val.isoformat() if _idt_val else None,
@@ -594,7 +613,7 @@ def read_photo_info(filepath: str) -> PhotoInfo:
         "software": str(tags.get("Image Software", "") or tags.get("Software", "")),
     }
 
-    gps_lat = _extract_gps(tags)
+    gps_lat = tags.get("_gps_decimal") or _extract_gps(tags)
     if gps_lat:
         info.extra["gps"] = gps_lat
 
@@ -605,14 +624,21 @@ def read_photo_info(filepath: str) -> PhotoInfo:
 
 
 def _infer_device_from_filename(info: PhotoInfo) -> None:
-    """根据文件名前缀推断设备（无 EXIF 品牌信息时的补充）"""
+    """根据 config.FILENAME_DEVICE_RULES 数据驱动推断设备（无 EXIF 品牌信息时的补充）。"""
     if info.make:
         return
+    import config as _cfg
     basename = os.path.basename(info.filepath)
-    name_lower = basename.lower()
-    if name_lower.startswith("c360_") or name_lower.startswith("http_imgload"):
-        info.make = "Xiaomi"
-        info.model = "MiOne"
+    stem = os.path.splitext(basename)[0]
+    for rule in getattr(_cfg, "FILENAME_DEVICE_RULES", []):
+        pat = rule.get("pattern")
+        if not pat:
+            continue
+        if _re.search(pat, stem, _re.IGNORECASE) or _re.search(pat, basename, _re.IGNORECASE):
+            info.make = rule.get("make", "")
+            if rule.get("model"):
+                info.model = rule["model"]
+            return
 
 
 def _extract_gps(tags) -> str:
@@ -772,39 +798,61 @@ def read_photo_infos_parallel(
     filepaths: List[str],
     max_workers: int = 8,
     progress_callback=None,
+    dry_run: bool = False,
 ) -> List[PhotoInfo]:
-    """多线程并行读取元数据信息（按盘逐个处理，读完一个盘立即保存缓存）。"""
-    results: List[Optional[PhotoInfo]] = [None] * len(filepaths)
+    """多线程并行读取元数据信息（增量合并缓存，无 EXIF 哨兵 100% 命中，dry_run 不写盘）。"""
+    from cache_store import load_meta_cache_entries, save_meta_cache_merged, stat_matches_strict
+    from hashing import normalize_path, to_long_path
 
+    results: List[Optional[PhotoInfo]] = [None] * len(filepaths)
     _get_ffprobe_path()
 
-    # ── 按盘符分组，记录每个文件在 results 中的索引 ──
+    # ── 按盘符分组（无盘符相对路径归入 "" 组，不再静默丢弃） ──
     drive_indices: Dict[str, List[int]] = {}
     drive_dirs: Dict[str, List[str]] = {}
     for i, fp in enumerate(filepaths):
-        drv = os.path.splitdrive(fp)[0].upper()
-        if drv:
-            drive_indices.setdefault(drv, []).append(i)
-            drive_dirs.setdefault(drv, []).append(os.path.dirname(fp))
+        abs_fp = os.path.abspath(fp)
+        drv = os.path.splitdrive(abs_fp)[0].upper()
+        drive_indices.setdefault(drv, []).append(i)
+        drive_dirs.setdefault(drv, []).append(os.path.dirname(abs_fp))
 
-    # ── 加载目标盘备份缓存（所有源盘的元数据统一备份） ──
-    backup_dir = _get_backup_cache_dir()
+    backup_dir = None if dry_run else _get_backup_cache_dir()
+    if dry_run:
+        import config as _cfg
+        ref = getattr(_cfg, "REPORT_DIR", "") or getattr(_cfg, "DEST_CAMERA", "")
+        if ref:
+            drv_b = os.path.splitdrive(os.path.abspath(ref))[0]
+            if drv_b and os.path.isdir(os.path.join(drv_b + os.sep, _CACHE_DIR)):
+                backup_dir = os.path.join(drv_b + os.sep, _CACHE_DIR)
     backup_path = os.path.join(backup_dir, _META_CACHE_FILENAME) if backup_dir else None
-    backup_cache = _load_meta_cache(backup_path) if backup_path else {}
+    backup_cache = load_meta_cache_entries(backup_path) if (backup_path and os.path.isfile(backup_path)) else {}
     if backup_cache:
         logger.info(f"目标盘元数据备份缓存: {len(backup_cache)} 条")
 
     total_cache_hits = 0
-    all_valid_entries: Dict[str, dict] = {}
+    all_new_entries: Dict[str, dict] = {}
 
-    # ── 逐盘处理：加载缓存 → 读取 → 保存缓存 ──
     for drv, indices in drive_indices.items():
         unique_hints = sorted(set(drive_dirs[drv]), key=len)[:5]
-        cache_path = _meta_cache_path_for_drive(drv, unique_hints)
-        cached = _load_meta_cache(cache_path) if cache_path else {}
+        if dry_run:
+            cache_path = None
+            if drv:
+                cand = os.path.join(drv + os.sep, _CACHE_DIR, _META_CACHE_FILENAME)
+                if os.path.isfile(cand):
+                    cache_path = cand
+            if not cache_path:
+                for hp in unique_hints:
+                    cand = os.path.join(hp, _CACHE_DIR, _META_CACHE_FILENAME)
+                    if os.path.isfile(cand):
+                        cache_path = cand
+                        break
+        else:
+            cache_path = _meta_cache_path_for_drive(drv, unique_hints) if drv else None
+
+        cached = load_meta_cache_entries(cache_path) if cache_path else {}
 
         # 合并备份缓存（源盘缓存优先，备份兜底）
-        if backup_cache:
+        if backup_cache and drv:
             drv_prefix = drv.upper()
             for k, v in backup_cache.items():
                 if os.path.splitdrive(k)[0].upper() == drv_prefix and k not in cached:
@@ -814,13 +862,16 @@ def read_photo_infos_parallel(
         cache_hits = 0
         for i in indices:
             fp = filepaths[i]
-            entry = cached.get(fp)
+            nkey = normalize_path(fp)
+            entry = cached.get(nkey) or cached.get(fp)
             if entry:
                 try:
-                    st = os.stat(fp)
-                    if _time_match(entry, st.st_mtime, st.st_ctime) and st.st_size == entry["size"]:
+                    st = os.stat(to_long_path(fp))
+                    if stat_matches_strict(entry, st.st_size, st.st_mtime):
                         extra = entry.get("info", {}).get("extra", {})
-                        if "_exif_original" not in extra and "_video_creation" not in extra:
+                        if ("_exif_original" not in extra
+                                and "_video_creation" not in extra
+                                and not extra.get("_exif_checked")):
                             to_read.append(i)
                             continue
                         results[i] = _dict_to_photo_info(fp, entry["info"])
@@ -835,64 +886,58 @@ def read_photo_infos_parallel(
         total_cache_hits += cache_hits
 
         new_entries: Dict[str, dict] = {}
-        if to_read:
+        if to_read and not is_interrupted():
             pool = ThreadPoolExecutor(max_workers=max_workers)
             try:
                 futures = {pool.submit(read_photo_info, filepaths[i]): i for i in to_read}
                 for future in _interruptible_as_completed(futures):
                     idx = futures[future]
                     fp = filepaths[idx]
+                    read_failed = False
                     try:
                         info = future.result()
                     except Exception:
                         info = PhotoInfo(filepath=fp)
+                        read_failed = True
                     results[idx] = info
-                    try:
-                        st = os.stat(fp)
-                        new_entries[fp] = {
-                            "mtime": st.st_mtime,
-                            "ctime": st.st_ctime,
-                            "size": st.st_size,
-                            "info": _photo_info_to_dict(info),
-                        }
-                    except OSError:
-                        pass
+                    # 中断或异常产生的空壳 PhotoInfo 绝不写入缓存
+                    if not read_failed and not is_interrupted():
+                        try:
+                            st = os.stat(to_long_path(fp))
+                            new_entries[fp] = {
+                                "mtime": st.st_mtime,
+                                "ctime": st.st_ctime,
+                                "size": st.st_size,
+                                "info": _photo_info_to_dict(info),
+                            }
+                        except OSError:
+                            pass
                     if progress_callback:
                         progress_callback()
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
-        # 立即保存该盘缓存
-        if cache_path:
-            valid_entries: Dict[str, dict] = {}
-            for i in indices:
-                fp = filepaths[i]
-                entry = new_entries.get(fp) or cached.get(fp)
-                if entry:
-                    valid_entries[fp] = entry
-            if valid_entries:
-                _save_meta_cache(cache_path, valid_entries)
-                all_valid_entries.update(valid_entries)
-        else:
-            # 源盘无法写缓存时仍收集条目用于备份
-            for i in indices:
-                fp = filepaths[i]
-                entry = new_entries.get(fp) or cached.get(fp)
-                if entry:
-                    all_valid_entries[fp] = entry
+        # 增量合并保存该盘缓存（局部扫描绝不清空同盘其他目录缓存；dry_run 不写盘）
+        if not dry_run and new_entries:
+            if cache_path:
+                try:
+                    save_meta_cache_merged(cache_path, new_entries)
+                except OSError as e:
+                    logger.warning(f"保存元数据缓存失败: {e}")
+            all_new_entries.update(new_entries)
 
-    # ── 将所有源盘缓存同步到目标盘备份 ──
-    if backup_path and all_valid_entries:
-        merged = dict(backup_cache)
-        merged.update(all_valid_entries)
-        _save_meta_cache(backup_path, merged)
-        new_count = len(merged) - len(backup_cache)
-        if new_count > 0:
-            logger.info(f"元数据备份缓存同步: +{new_count} 条, 总计 {len(merged)} 条 → {backup_path}")
+    # ── 将新增/变更条目增量同步到目标盘备份 ──
+    if not dry_run and backup_path and all_new_entries:
+        try:
+            save_meta_cache_merged(backup_path, all_new_entries)
+        except OSError as e:
+            logger.warning(f"保存元数据备份缓存失败: {e}")
 
     if total_cache_hits:
-        logger.info(f"元数据缓存命中 {total_cache_hits}/{len(filepaths)} 个文件，"
-                     f"需读取: {len(filepaths) - total_cache_hits} 个")
+        logger.info(
+            f"元数据缓存命中 {total_cache_hits}/{len(filepaths)} 个文件，"
+            f"需读取: {len(filepaths) - total_cache_hits} 个"
+        )
 
     for i, r in enumerate(results):
         if r is None:

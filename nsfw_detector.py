@@ -99,37 +99,31 @@ _RAW_EXTENSIONS = {
 
 
 def _preprocess_single(filepath: str) -> Optional[np.ndarray]:
-    """读取并预处理单张图片: resize 224x224, rescale 1/255, normalize (0.5, 0.5)"""
+    """读取并预处理单张图片: resize 224x224, rescale 1/255, normalize (0.5, 0.5)，自动支持 HEIC。"""
     ext = os.path.splitext(filepath)[1].lower()
     if ext in _RAW_EXTENSIONS:
         return None
 
+    from pipeline_ai import open_pil_rgb
+    img = open_pil_rgb(filepath, draft_size=(_INPUT_SIZE, _INPUT_SIZE))
+    if img is None:
+        return None
     try:
-        img = Image.open(filepath)
-        # JPEG 缩放加载：在 DCT 层直接降采样，避免全量解码大图
-        if ext in (".jpg", ".jpeg") and hasattr(img, "draft"):
-            img.draft("RGB", (_INPUT_SIZE, _INPUT_SIZE))
-            img.load()
-        img = img.convert("RGB")
-        img = img.resize((_INPUT_SIZE, _INPUT_SIZE), Image.BILINEAR)
-        arr = np.array(img, dtype=np.float32) / 255.0
+        resized = img.resize((_INPUT_SIZE, _INPUT_SIZE), Image.BILINEAR)
+        arr = np.array(resized, dtype=np.float32) / 255.0
         arr = (arr - _MEAN) / _STD
         return arr.transpose(2, 0, 1)  # HWC → CHW
     except Exception as e:
         logger.debug("NSFW 预处理失败 %s: %s", filepath, e)
         return None
+    finally:
+        img.close()
 
 
 def _read_image_cv2(filepath: str):
-    """用 numpy buffer 读取图片，绕过 OpenCV 无法处理中文路径的问题"""
-    import cv2
-    try:
-        with open(filepath, "rb") as f:
-            data = np.frombuffer(f.read(), np.uint8)
-        return cv2.imdecode(data, cv2.IMREAD_COLOR)
-    except Exception as e:
-        logger.debug("NudeNet 读取失败 %s: %s", filepath, e)
-        return None
+    """读取图片为 BGR ndarray（支持中文路径与 HEIC/HEIF 自动解码）。"""
+    from pipeline_ai import read_bgr_image
+    return read_bgr_image(filepath)
 
 
 class NsfwDetector:
@@ -138,100 +132,113 @@ class NsfwDetector:
     COARSE_THRESHOLD = 0.3  # Falconsai 粗筛阈值
 
     def __init__(self, threshold: float = 0.5):
+        import threading as _th
         self.threshold = threshold
         self._session = None
         self._use_gpu = False
         self._input_name = ""
         self._nude_detector = None
+        self._model_lock = _th.Lock()
+
+    def close(self) -> None:
+        """释放 ONNX Session 与 NudeNet 显存。"""
+        import gc
+        with self._model_lock:
+            self._session = None
+            self._nude_detector = None
+        gc.collect()
 
     # ── Falconsai 模型管理 ──
 
     def _ensure_model(self):
         if self._session is not None:
             return
+        with self._model_lock:
+            if self._session is not None:
+                return
 
-        _add_nvidia_dll_paths()
-        import onnxruntime as ort
+            _add_nvidia_dll_paths()
+            import onnxruntime as ort
 
-        model_path = _get_local_model()
-        available = ort.get_available_providers()
+            model_path = _get_local_model()
+            available = ort.get_available_providers()
 
-        if "CUDAExecutionProvider" in available:
-            try:
-                sess = ort.InferenceSession(
-                    model_path,
-                    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
-                )
-                if "CUDAExecutionProvider" in sess.get_providers():
-                    self._session = sess
-                    self._use_gpu = True
-                    self._input_name = sess.get_inputs()[0].name
-                    logger.info("NSFW 粗筛: Falconsai GPU (CUDA), 粗筛阈值 %.2f", self.COARSE_THRESHOLD)
-                    logger.info("NSFW 精检: NudeNet 目标检测, 最终阈值 %.0f%%", self.threshold * 100)
-                    return
-                del sess
-            except Exception:
-                pass
-            logger.info("CUDA 不可用, 回退 CPU 模式")
+            if "CUDAExecutionProvider" in available:
+                try:
+                    sess = ort.InferenceSession(
+                        model_path,
+                        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+                    )
+                    if "CUDAExecutionProvider" in sess.get_providers():
+                        self._session = sess
+                        self._use_gpu = True
+                        self._input_name = sess.get_inputs()[0].name
+                        logger.info("NSFW 粗筛: Falconsai GPU (CUDA), 粗筛阈值 %.2f", self.COARSE_THRESHOLD)
+                        logger.info("NSFW 精检: NudeNet 目标检测, 最终阈值 %.0f%%", self.threshold * 100)
+                        return
+                    del sess
+                except Exception:
+                    pass
+                logger.info("CUDA 不可用, 回退 CPU 模式")
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.inter_op_num_threads = 1
-        sess_opts.intra_op_num_threads = min(os.cpu_count() or 4, 4)
-        self._session = ort.InferenceSession(
-            model_path, sess_options=sess_opts,
-            providers=["CPUExecutionProvider"],
-        )
-        self._input_name = self._session.get_inputs()[0].name
-        self._use_gpu = False
-        logger.info("NSFW 粗筛: Falconsai CPU, 粗筛阈值 %.2f", self.COARSE_THRESHOLD)
-        logger.info("NSFW 精检: NudeNet 目标检测, 最终阈值 %.0f%%", self.threshold * 100)
+            sess_opts = ort.SessionOptions()
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.intra_op_num_threads = min(os.cpu_count() or 4, 4)
+            self._session = ort.InferenceSession(
+                model_path, sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+            self._input_name = self._session.get_inputs()[0].name
+            self._use_gpu = False
+            logger.info("NSFW 粗筛: Falconsai CPU, 粗筛阈值 %.2f", self.COARSE_THRESHOLD)
+            logger.info("NSFW 精检: NudeNet 目标检测, 最终阈值 %.0f%%", self.threshold * 100)
 
     # ── NudeNet 模型管理 ──
 
     def _ensure_nudenet(self):
         if self._nude_detector is not None:
             return
-        from nudenet import NudeDetector
-        self._nude_detector = NudeDetector()
-        logger.info("NudeNet 已加载")
+        with self._model_lock:
+            if self._nude_detector is not None:
+                return
+            from nudenet import NudeDetector
+            self._nude_detector = NudeDetector()
+            logger.info("NudeNet 已加载")
 
     # ── NudeNet 精检 ──
 
-    def nudenet_check_image(self, filepath: str) -> float:
-        """NudeNet 精检单张图片，返回最高暴露部位置信度（无暴露返回 0）"""
+    def nudenet_check_image(self, filepath: str) -> Optional[float]:
+        """NudeNet 精检单张图片，返回最高暴露部位置信度；读图/推理失败返回 None（绝不返回 0.0 毒化缓存）。"""
         self._ensure_nudenet()
         img = _read_image_cv2(filepath)
         if img is None:
-            return 0.0
+            return None
         try:
             detections = self._nude_detector.detect(img)
         except Exception as e:
             logger.debug("NudeNet 检测异常 %s: %s", filepath, e)
-            return 0.0
+            return None
         return _nudenet_max_score(detections)
 
-    def nudenet_check_video(self, filepath: str, max_frames: int = 3) -> float:
-        """NudeNet 精检视频：抽帧后逐帧检测，返回最高分"""
+    def nudenet_check_video(self, filepath: str, max_frames: int = 3) -> Optional[float]:
+        """NudeNet 精检视频：使用 TemporaryDirectory 抽帧，确保异常也 100% 清理目录。"""
         self._ensure_nudenet()
-        frames = _extract_video_frames(filepath, max_frames)
-        if not frames:
-            return 0.0
-        max_score = 0.0
-        for fp in frames:
-            img = _read_image_cv2(fp)
-            if img is not None:
-                try:
-                    detections = self._nude_detector.detect(img)
-                    score = _nudenet_max_score(detections)
-                    max_score = max(max_score, score)
-                except Exception:
-                    pass
-        for fp in frames:
-            try:
-                os.unlink(fp)
-            except OSError:
-                pass
-        return max_score
+        with _extract_video_frames_ctx(filepath, max_frames) as frames:
+            if not frames:
+                return None
+            max_score = 0.0
+            valid_frames = 0
+            for fp in frames:
+                img = _read_image_cv2(fp)
+                if img is not None:
+                    try:
+                        detections = self._nude_detector.detect(img)
+                        score = _nudenet_max_score(detections)
+                        valid_frames += 1
+                        max_score = max(max_score, score)
+                    except Exception:
+                        pass
+            return max_score if valid_frames > 0 else None
 
     # ── Falconsai 粗筛接口（供 organizer 双缓冲流水线调用） ──
 
@@ -286,49 +293,44 @@ class NsfwDetector:
                 scores[idx] = self.nudenet_check_image(filepaths[idx])
         return scores
 
-    def predict_video(self, filepath: str, max_frames: int = 3) -> float:
-        """两阶段视频检测：Falconsai 粗筛帧 → NudeNet 精检可疑帧"""
+    def predict_video(self, filepath: str, max_frames: int = 3) -> Optional[float]:
+        """两阶段视频检测：TemporaryDirectory 抽帧 → Falconsai 粗筛 → NudeNet 精检可疑帧"""
         self._ensure_model()
-        frames = _extract_video_frames(filepath, max_frames)
-        if not frames:
-            return 0.0
+        with _extract_video_frames_ctx(filepath, max_frames) as frames:
+            if not frames:
+                return None
 
-        # Stage 1: Falconsai 粗筛所有帧
-        arrays = []
-        valid_frames = []
-        for fp in frames:
-            arr = _preprocess_single(fp)
-            if arr is not None:
-                arrays.append(arr)
-                valid_frames.append(fp)
+            arrays = []
+            valid_frames = []
+            for fp in frames:
+                arr = _preprocess_single(fp)
+                if arr is not None:
+                    arrays.append(arr)
+                    valid_frames.append(fp)
 
-        if not arrays:
-            _cleanup_frames(frames)
-            return 0.0
+            if not arrays:
+                return None
 
-        coarse_scores = self._run_batch(np.stack(arrays, axis=0))
+            coarse_scores = self._run_batch(np.stack(arrays, axis=0))
 
-        # Stage 2: NudeNet 精检超过粗筛阈值的帧
-        suspicious_frames = [
-            fp for fp, cs in zip(valid_frames, coarse_scores)
-            if cs >= self.COARSE_THRESHOLD
-        ]
+            suspicious_frames = [
+                fp for fp, cs in zip(valid_frames, coarse_scores)
+                if cs >= self.COARSE_THRESHOLD
+            ]
 
-        max_score = 0.0
-        if suspicious_frames:
-            self._ensure_nudenet()
-            for fp in suspicious_frames:
-                img = _read_image_cv2(fp)
-                if img is not None:
-                    try:
-                        detections = self._nude_detector.detect(img)
-                        score = _nudenet_max_score(detections)
-                        max_score = max(max_score, score)
-                    except Exception:
-                        pass
-
-        _cleanup_frames(frames)
-        return max_score
+            max_score = 0.0
+            if suspicious_frames:
+                self._ensure_nudenet()
+                for fp in suspicious_frames:
+                    img = _read_image_cv2(fp)
+                    if img is not None:
+                        try:
+                            detections = self._nude_detector.detect(img)
+                            score = _nudenet_max_score(detections)
+                            max_score = max(max_score, score)
+                        except Exception:
+                            pass
+            return max_score
 
 
 def _nudenet_max_score(detections: list) -> float:
@@ -357,59 +359,61 @@ def _softmax(x: np.ndarray) -> np.ndarray:
 
 # ── 视频抽帧 ──
 
-def _extract_video_frames(video_path: str, max_frames: int) -> List[str]:
-    """用 ffmpeg 从视频均匀抽取帧"""
-    tmpdir = tempfile.mkdtemp(prefix="nsfw_frames_")
-    try:
-        ffmpeg = _get_ffmpeg_path()
-        if not ffmpeg:
-            return []
+from contextlib import contextmanager as _contextmanager
 
-        duration = _get_video_duration(ffmpeg, video_path)
-        if duration <= 0:
-            duration = 30.0
 
-        interval = max(duration / (max_frames + 1), 1.0)
-        paths = []
-        for i in range(max_frames):
-            ts = interval * (i + 1)
-            if ts >= duration:
-                break
-            out = os.path.join(tmpdir, f"f_{i:03d}.jpg")
-            try:
-                subprocess.run(
-                    [ffmpeg, "-ss", f"{ts:.2f}", "-i", video_path,
-                     "-frames:v", "1", "-q:v", "2", "-y", out],
+@_contextmanager
+def _extract_video_frames_ctx(video_path: str, max_frames: int):
+    """使用 TemporaryDirectory 抽帧，确保任何异常路径都 100% 清理临时目录。"""
+    with tempfile.TemporaryDirectory(prefix="nsfw_frames_") as tmpdir:
+        paths: List[str] = []
+        try:
+            ffmpeg = _get_ffmpeg_path()
+            if ffmpeg:
+                duration = _get_video_duration(ffmpeg, video_path)
+                if duration <= 0:
+                    duration = 30.0
+                interval = max(duration / (max_frames + 1), 1.0)
+                run_kwargs = dict(
                     capture_output=True, timeout=15,
                     encoding="utf-8", errors="replace",
                 )
-                if os.path.isfile(out) and os.path.getsize(out) > 0:
-                    paths.append(out)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-        return paths
-    except Exception as e:
-        logger.debug("视频抽帧失败 %s: %s", video_path, e)
-        return []
+                if sys.platform == "win32":
+                    run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+                for i in range(max_frames):
+                    ts = interval * (i + 1)
+                    if ts >= duration:
+                        break
+                    out = os.path.join(tmpdir, f"f_{i:03d}.jpg")
+                    try:
+                        subprocess.run(
+                            [ffmpeg, "-ss", f"{ts:.2f}", "-i", video_path,
+                             "-frames:v", "1", "-q:v", "2", "-y", out],
+                            **run_kwargs,
+                        )
+                        if os.path.isfile(out) and os.path.getsize(out) > 0:
+                            paths.append(out)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+        except Exception as e:
+            logger.debug("视频抽帧失败 %s: %s", video_path, e)
+        yield paths
 
 
 def _get_ffmpeg_path() -> Optional[str]:
-    try:
-        import static_ffmpeg
-        static_ffmpeg.add_paths()
-    except ImportError:
-        pass
-    import shutil
-    return shutil.which("ffmpeg")
+    from meta_writer import _get_ffmpeg_path as _mw_ffmpeg
+    return _mw_ffmpeg()
 
 
 def _get_video_duration(ffmpeg: str, path: str) -> float:
     import re
     try:
-        r = subprocess.run(
-            [ffmpeg, "-i", path], capture_output=True,
-            encoding="utf-8", errors="replace", timeout=10,
+        run_kwargs = dict(
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
         )
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        r = subprocess.run([ffmpeg, "-i", path], **run_kwargs)
         m = re.search(r"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)", r.stderr)
         if m:
             return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + int(m[4]) / 100.0
